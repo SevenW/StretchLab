@@ -55,6 +55,15 @@ class CurveMath(unittest.TestCase):
     def test_ghs_identity_at_zero_D(self):
         np.testing.assert_allclose(cv.ghs(X, 0.0, 2.0, 0.1), X)
 
+    def test_ghs_point_matches_ghs(self):
+        Ds = np.array([0.0, 0.3, 2.0, 40.0, 900.0])
+        for b in (-1.0, 0.0, 3.2):
+            for x, SP, LP, HP in ((0.11, 0.13, 0.08, 0.75), (0.5, 0.1, 0.0, 0.8),
+                                  (0.02, 0.05, 0.03, 1.0), (0.9, 0.2, 0.1, 0.7)):
+                ref = [float(cv.ghs(np.array([x]), D, b, SP, LP, HP)[0]) for D in Ds]
+                np.testing.assert_allclose(cv.ghs_point(x, Ds, b, SP, LP, HP), ref, atol=1e-7,
+                                           err_msg=str((b, x, SP)))
+
     def test_other_curves_monotone_and_bounded(self):
         for y in (cv.asinh_stretch(X, 500), cv.hypermetric(X, 3000, 6), cv.log_stretch(X, 1e4),
                   cv.masked_stretch(X, 0.3, 50), cv.rnc_root(X, 0.003, 5, 2, 0.12)):
@@ -130,7 +139,8 @@ class Engine(unittest.TestCase):
             self.skipTest("numba not installed")
         crop = self.img.data[:, 10:200, 20:300]
         for key, p in (("stf", {}), ("hms", {}), ("ghs", {"saturation": 1.5}),
-                       ("asinh", {"color": "unlinked", "contrast": 0.4})):
+                       ("asinh", {"color": "unlinked", "contrast": 0.4}),
+                       ("statghs", {}), ("ghs", {"chroma": 1.5, "saturation": 1.2})):
             prep = engine.prepare(self.img.stats, key, p)
             for fin in (prep.fin_u8, prep.fin_f):
                 a = engine.apply(crop, prep, fin=fin)
@@ -151,7 +161,8 @@ class Engine(unittest.TestCase):
         except ImportError:
             self.skipTest("torch not installed")
         from stretchlab import gpu
-        for key, p in (("hms", {}), ("stat", {"saturation": 1.3}), ("stf", {"color": "unlinked"})):
+        for key, p in (("hms", {}), ("stat", {"saturation": 1.3}), ("stf", {"color": "unlinked"}),
+                       ("statghs", {}), ("ghs", {"chroma": 1.5})):
             prep = engine.prepare(self.img.stats, key, p, n=engine.N_EXPORT,
                                   n_out=engine.N_OUT_EXPORT)
             a = engine.apply(self.img.data, prep, out_dtype=np.float32)
@@ -164,6 +175,103 @@ class Engine(unittest.TestCase):
         self.assertLessEqual(rect[1], 20.7)
         self.assertGreaterEqual(rect[2], 200.2 - 4)
         self.assertGreater(arr.shape[1], 0)
+
+    def test_level_for_oversample_and_budget(self):
+        img = self.img                        # 450 x 300, levels 0..3
+        box = (0, 0, img.width, img.height)
+        self.assertEqual(img.level_for(*box, 0.1), 3)                   # fast: nearest level
+        self.assertEqual(img.level_for(*box, 0.1, oversample=2), 1)     # floor(log2 10) - 2
+        self.assertEqual(img.level_for(*box, 0.1, oversample=5), 0)
+        self.assertEqual(img.level_for(*box, 0.1, oversample=2, budget=10_000), 2)
+        self.assertEqual(img.level_for(*box, 0.1, oversample=2, budget=1), 3)   # never coarser
+        self.assertEqual(img.level_for(*box, 1.5, oversample=2), 0)
+        arr, rect = img.region(*box, 0.1, oversample=2)
+        self.assertEqual(arr.shape[1:], img.levels[1].shape[1:])
+        self.assertEqual(rect, (0, 0, img.width, img.height))
+
+    def test_area_resize_is_box_filter(self):
+        rng = np.random.default_rng(5)
+        a = rng.integers(0, 256, (64, 96, 3), dtype=np.uint8)
+        block = a.reshape(16, 4, 24, 4, 3).astype(float).mean(axis=(1, 3))
+        for out in (engine.area_resize(a, 24, 16), engine._area_numpy(a, 24, 16)):
+            self.assertEqual(out.shape, (16, 24, 3))
+            self.assertLessEqual(float(np.abs(out - block).max()), 0.51)
+        # fractional factors: numba and numpy agree, flat images stay flat
+        b = engine.area_resize(a, 37, 23)
+        c = engine._area_numpy(a, 37, 23)
+        self.assertLessEqual(int(np.abs(b.astype(int) - c).max()), 1)
+        flat = np.full((50, 70, 1), 77, np.uint8)
+        self.assertTrue(np.all(engine.area_resize(flat, 33, 19) == 77))
+
+    def test_stretch_then_average_shrinks_stars(self):
+        """The accurate preview's reason to exist: on a field of small stars, stretching
+        binned linear data shows far more star light than stretching first and
+        averaging after (the stretch is concave), and a brighter sky."""
+        rng = np.random.default_rng(11)
+        H = W = 512
+        a = 0.01 + 0.0004 * rng.standard_normal((H, W))
+        yy, xx = np.mgrid[0:H, 0:W]
+        for _ in range(400):                              # small PSFs (σ 0.9 px)
+            y0, x0, pk = rng.uniform(4, H - 4), rng.uniform(4, W - 4), 10 ** rng.uniform(-2.5, -0.5)
+            sl = (slice(int(y0) - 4, int(y0) + 5), slice(int(x0) - 4, int(x0) + 5))
+            a[sl] += pk * np.exp(-((yy[sl] - y0) ** 2 + (xx[sl] - x0) ** 2) / (2 * 0.9 ** 2))
+        img = AstroImage(np.repeat(np.clip(a, 0, 1)[None].astype(np.float32), 3, axis=0))
+        img.build_pyramid(min_side=32)
+        prep = engine.prepare(img.stats, "stf", {})
+        lvl, f = 3, 8
+        binned = engine.apply(img.levels[lvl], prep).astype(float)[..., 0]
+        avg = engine.area_resize(engine.apply(img.levels[0], prep), W // f, H // f)[..., 0]
+        sky = np.median(avg)
+        star_binned = np.mean(binned > sky + 40)
+        star_avg = np.mean(avg > sky + 40)
+        self.assertGreater(star_binned, 2.0 * star_avg, (star_binned, star_avg))
+        self.assertGreater(np.median(binned), sky)
+
+    def test_chroma_boost(self):
+        """Signal colour boost: sky untouched, luminance kept, no clipping, more
+        chroma on the signal; 0 = identical to before."""
+        st = self.img.stats
+        base = engine.prepare(st, "ghs", {})
+        boost = engine.prepare(st, "ghs", {"chroma": 1.5})
+        self.assertIsNotNone(engine.prepare(st, "stf", {"chroma": 0.0}).fused)
+        self.assertIsNone(engine.prepare(st, "stf", {"chroma": 0.5}).fused)
+        a = engine.apply_sample(st.metric_sample, base)
+        b = engine.apply_sample(st.metric_sample, boost)
+        w = base.weights[:, None]
+        La, Lb = (a * w).sum(0), (b * w).sum(0)
+        self.assertLess(float(np.abs(La - Lb).max()), 2e-3)                 # luminance kept
+        self.assertTrue(((b >= 0) & (b <= 1)).all())
+        sky = La < boost.resolved["chroma_from"] - 0.01
+        self.assertTrue(sky.any())
+        self.assertLess(float(np.abs(a[:, sky] - b[:, sky]).max()), 2e-3)   # sky unchanged
+        sig = (La > boost.resolved["chroma_from"] + 0.2) & (La < 0.75)
+        ca, cb = a.max(0) - a.min(0), b.max(0) - b.min(0)
+        self.assertGreater(float(np.mean(cb[sig] - ca[sig])), 0.0)
+        self.assertTrue((cb[sig] >= ca[sig] - 2e-3).all())
+
+    def test_statghs(self):
+        """Two-stage stretch: auto D puts the sky on the target in every colour mode;
+        the curve is monotone; the GHS stage concentrates contrast above the sky."""
+        st = self.img.stats
+        for mode in ("linked", "unlinked", "luminance"):
+            for t in (0.15, 0.2, 0.3):
+                prep = engine.prepare(st, "statghs", {"color": mode, "target": t})
+                if mode == "linked":
+                    med = float(np.mean([c.median for c in st.channels]))
+                    y = float(engine.curve_points(prep, np.array([med]))[0, 0])
+                    self.assertAlmostEqual(y, t, delta=0.01, msg=(mode, t))
+                for curve in engine.curve_points(prep, X):
+                    self.assertTrue(_monotone(curve, 1e-6), (mode, t))
+                if t <= 0.2:
+                    self.assertGreater(prep.resolved["sf"], 0.0, (mode, t))
+        # steeper just above the sky than a plain MTF to the same sky level
+        g = engine.prepare(st, "statghs", {"color": "linked", "target": 0.2})
+        s = engine.prepare(st, "stf", {"color": "linked", "target": 0.2, "shadows": -2.8})
+        med = float(np.mean([c.median for c in st.channels]))
+        sig = float(np.mean([c.madn for c in st.channels]))
+        xs = np.array([med, med + 3 * sig])
+        dg, ds = np.diff(engine.curve_points(g, xs)[0]), np.diff(engine.curve_points(s, xs)[0])
+        self.assertGreater(float(dg[0]), float(ds[0]))
 
 
 class FileIO(unittest.TestCase):

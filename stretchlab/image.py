@@ -66,14 +66,37 @@ class AstroImage:
             self.levels.append(lv)
         self.pyramid_ready = True
 
+    def level_for(self, x0: float, y0: float, x1: float, y1: float, device_scale: float,
+                  oversample: int = 0, budget: int | None = None) -> int:
+        """Pyramid level to stretch for a view of rect [x0,x1)×[y0,y1) at ``device_scale``.
+
+        ``oversample = 0``: the level closest to the display resolution (fast preview).
+        ``oversample = k``: k levels finer than the finest level that still matches the
+        display, but no finer than the crop fits in ``budget`` pixels.  The caller
+        stretches those pixels and averages them down in display space - the order
+        Siril uses, so stars and noise look as they will in the exported image."""
+        if device_scale >= 1:
+            return 0
+        if oversample <= 0:
+            return int(round(math.log2(1.0 / device_scale)))
+        base = int(math.floor(math.log2(1.0 / device_scale) + 1e-9))
+        lvl = max(0, base - oversample)
+        if budget:
+            w = max(1.0, min(x1, self.width) - max(x0, 0.0))
+            h = max(1.0, min(y1, self.height) - max(y0, 0.0))
+            while lvl < base and w * h / 4 ** lvl > budget:
+                lvl += 1
+        return lvl
+
     def region(self, x0: float, y0: float, x1: float, y1: float, device_scale: float,
-               max_level: int | None = None):
+               max_level: int | None = None, oversample: int = 0, budget: int | None = None):
         """Pixels covering image rect [x0,x1)×[y0,y1) for display at ``device_scale``
         (device px per image px).  Returns (array (C,h,w) view, (ix0, iy0, ix1, iy1))
         where the second tuple is the exact image-space rect the array covers.
         ``max_level`` caps the pyramid level, so aligned layers whose pyramids are
-        at different stages of building still return the same pixels."""
-        want = 0 if device_scale >= 1 else int(round(math.log2(1.0 / device_scale)))
+        at different stages of building still return the same pixels.
+        ``oversample`` / ``budget``: see :meth:`level_for`."""
+        want = self.level_for(x0, y0, x1, y1, device_scale, oversample, budget)
         lvl = min(want, len(self.levels) - 1)
         if max_level is not None:
             lvl = max(0, min(lvl, max_level))

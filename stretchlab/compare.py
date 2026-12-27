@@ -69,6 +69,17 @@ def _scaled(img, width: int):
     return img.scaledToWidth(width, Qt.TransformationMode.SmoothTransformation)
 
 
+OVERSAMPLE = 2      # overview: stretch this many pyramid levels finer, then average down
+
+
+def _downsample(buf: np.ndarray, width: int) -> np.ndarray:
+    """Area-average a stretched (h, w, C) uint8 frame down to ``width``."""
+    h, w = buf.shape[:2]
+    if w <= width:
+        return buf
+    return engine.area_resize(buf, width, max(1, int(round(width * h / w))))
+
+
 def _sheet(rows: list[list], col_titles: list[str], row_titles: list[str], cell_w: int,
            path: str, title: str):
     """rows[r][c] = (QImage, caption).  Writes a labelled contact sheet."""
@@ -213,10 +224,13 @@ def run(args, log=print) -> str:
     if args.layers:
         cols += [("starless", "starless layer", 0, "starless"), ("stars", "stars layer", 0, "stars")]
 
+    # stretch OVERSAMPLE levels finer than the overview needs, then average down:
+    # stretching binned linear data would make the stars look bigger than they are
     lvl = min(_level_for(full, args.width), *(len(sl.levels) - 1 for sl, _ in layers))
+    lvl = max(0, lvl - OVERSAMPLE)
     crops = [(f"crop {i + 1}", tuple(int(v) for v in c.split(","))) for i, c in enumerate(args.crop)] \
         if args.crop else auto_crops(full, layers[0][0], args.crop_size)
-    log(f"overview from pyramid level {lvl} ({full.levels[lvl].shape[2]} px wide), "
+    log(f"overview stretched at pyramid level {lvl} ({full.levels[lvl].shape[2]} px wide), "
         f"crops: " + "; ".join(f"{n} {r}" for n, r in crops))
 
     items = _items(args)
@@ -237,8 +251,7 @@ def run(args, log=print) -> str:
 
             def render(a, b):
                 return starsep.render(a, b, plan) if plan is not None else engine.apply(a, prep)
-            ov = _qimage(render(full.levels[lvl], sl.levels[lvl]))
-            ov = _scaled(ov, args.width)
+            ov = _qimage(_downsample(render(full.levels[lvl], sl.levels[lvl]), args.width))
             fn = f"{si:02d}_{key}_{cid}.jpg"
             ov.save(os.path.join(out, fn), quality=92)
             row.append((ov, _caption(m)))

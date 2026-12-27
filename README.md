@@ -154,6 +154,7 @@ tests/                python -m unittest discover -s tests -v
 
 StretchLab is licensed under the [GNU General Public License v3.0 or later](LICENSE) (`GPL-3.0-or-later`).
 
+- [docs/PROCESSING-ORDER.md](docs/PROCESSING-ORDER.md) gives the recommended order of processing steps, before and after the stretch.
 - [docs/LICENSING.md](docs/LICENSING.md) explains how third-party code may be reused and lists which projects are compatible.
 - [THIRD_PARTY.md](THIRD_PARTY.md) records every piece of code taken from other projects.
 

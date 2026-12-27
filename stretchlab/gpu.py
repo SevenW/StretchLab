@@ -98,6 +98,7 @@ def _apply_torch(data: np.ndarray, prep: engine.Prepared, dev) -> np.ndarray:
     bp = torch.from_numpy(prep.bp[:C].copy()).to(dev).view(C, 1, 1)
     inv = torch.from_numpy(prep.inv[:C].copy()).to(dev).view(C, 1, 1)
     w = torch.from_numpy(prep.weights[:C].copy()).to(dev).view(C, 1, 1)
+    cmask = torch.from_numpy(prep.cmask.copy()).to(dev)
     n1 = tables.shape[1] - 1
     m1 = fin.shape[0] - 1
     out = np.empty((H, W, C), np.float32)
@@ -142,6 +143,15 @@ def _apply_torch(data: np.ndarray, prep: engine.Prepared, dev) -> np.ndarray:
             if prep.saturation != 1.0 and C == 3:
                 Lo = (y * w).sum(0, keepdim=True)
                 y = (Lo + prep.saturation * (y - Lo)).clamp(0, 1)
+            if prep.chroma > 0.0 and C == 3:
+                Lo = (y * w).sum(0, keepdim=True)
+                g = 1.0 + prep.chroma * lerp(cmask, Lo, cmask.shape[0] - 1)
+                d = y - Lo
+                inf = torch.full_like(d, float("inf"))
+                lim = torch.where(d > 1e-7, (1 - Lo) / d.clamp(min=1e-7),
+                                  torch.where(d < -1e-7, Lo / (-d).clamp(min=1e-7), inf))
+                g = torch.minimum(g, lim.min(0, keepdim=True).values).clamp(min=1.0)
+                y = Lo + g * d
             res = fin[q(y, m1)]
             out[a:b] = res.permute(1, 2, 0).cpu().numpy()
     return out

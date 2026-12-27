@@ -55,6 +55,10 @@ COMMON_PARAMS: tuple[Param, ...] = (
     Param("white", "Highlights → white", 0.0, 8.0, 0.0, group="Colour",
           tip="Luminance mode: bright pixels converge to white, k = L'^p (0 = off)"),
     Param("saturation", "Saturation", 0.0, 2.5, 1.0, group="Finish", decimals=2),
+    Param("chroma", "Signal colour boost", 0.0, 2.0, 0.0, group="Finish", decimals=2,
+          tip="Saturation boost on the signal only (dust, nebula, galaxy): none on the sky, so "
+              "background noise stays grey; less in the highlights; limited so no channel "
+              "clips. 0 = off"),
     Param("contrast", "Contrast", -1.0, 1.0, 0.0, group="Finish", decimals=2),
     Param("black", "Output black level", 0.0, 0.3, 0.0, group="Finish"),
 )
@@ -209,6 +213,94 @@ class GHS(Stretch):
         D = math.expm1(sf)
         r.update(sf=sf, sp=sp)
         return lambda x: cv.ghs(x, D, b, sp, lp, hp)
+
+
+class StatGHS(Stretch):
+    key, name, short = "statghs", "Stat + GHS (two-stage)", "Stat+GHS"
+    description = ("Two stages, as in the side-by-side viewer: an MTF puts the sky on a low "
+                   "first target, then GHS with its symmetry point just above the sky of that "
+                   "stretched image. Most contrast goes to the faint signal right above the "
+                   "sky. D is solved so the sky lands on the target.")
+    params = (
+        Param("sf", "Stretch factor ln(D+1)", 0.0, 8.0, None, auto=True, decimals=3),
+        _target(0.20),
+        Param("t1", "First-stage target", 0.02, 0.4, 0.11,
+              tip="Sky level after the MTF stage; the GHS stage lifts it to the target"),
+        Param("sp_k", "Symmetry point (σ above sky)", -3.0, 10.0, 0.8, decimals=2,
+              tip="GHS symmetry point, in units of the first-stage sky noise above the sky"),
+        Param("lp_k", "Shadow protection (σ below sky)", 0.0, 10.0, 1.5, decimals=2),
+        Param("b", "Local intensity b", -2.0, 15.0, 3.2, decimals=2),
+        Param("hp", "Highlight protection", 0.0, 1.0, 0.75),
+        _bp(2.8),
+    )
+    overrides = {"color": "unlinked", "chroma": 0.7}
+    sweep = (("target", (0.15, 0.20, 0.25)), ("sp_k", (0.0, 0.8, 3.0)))
+
+    T1_SHARE = 0.6       # first-stage target at most this share of the final target
+    _GRID = np.linspace(0.0, 8.0, 33)
+
+    def _stage(self, ns, p, t1):
+        """First-stage MTF to ``t1`` and the GHS anchors placed in its output."""
+        m = cv.mtf_midtone_for(ns.median, t1)
+
+        def s1(x):
+            return cv.mtf(np.clip(np.asarray(x, np.float64), 0, 1), m)
+        # first-stage sky noise: half the spread of ±1 σ through the MTF
+        sig = 0.5 * (float(s1(ns.median + ns.madn)) - float(s1(max(ns.median - ns.madn, 0.0))))
+        sp = float(np.clip(t1 + p["sp_k"] * sig, 1e-5, 0.95))
+        lp = float(np.clip(t1 - p["lp_k"] * sig, 0.0, 0.85 * sp))
+        hp = float(np.clip(max(p["hp"], sp + 0.15), sp, 1.0))
+        b = p["b"]
+
+        def sky_out(sf):            # sky output for an array of stretch factors
+            return cv.ghs_point(t1, np.expm1(sf), b, sp, lp, hp)
+        return m, s1, (sp, lp, hp), sky_out
+
+    def curve(self, ns, p, r):
+        b, target = p["b"], p["target"]
+        grid = self._GRID
+        if p["sf"] is not None:
+            t1 = p["t1"]
+            m, s1, (sp, lp, hp), _ = self._stage(ns, p, t1)
+            sf = p["sf"]
+        else:
+            # The GHS stage can only lift the sky by a limited factor (less on noisy
+            # data), so the first stage stays below the target and is raised when
+            # the target is still out of reach.
+            t1 = min(p["t1"], self.T1_SHARE * target)
+            m, s1, (sp, lp, hp), f = self._stage(ns, p, t1)
+            vals = f(grid)
+            if vals.max() < target:
+                lo, hi = t1, min(target, 0.95)
+                for _ in range(14):
+                    mid = 0.5 * (lo + hi)
+                    if self._stage(ns, p, mid)[3](grid).max() >= target:
+                        hi = mid
+                    else:
+                        lo = mid
+                t1 = hi
+                m, s1, (sp, lp, hp), f = self._stage(ns, p, t1)
+                vals = f(grid)
+            # with SP above the sky, the sky output rises with D, peaks, then falls (the
+            # curve steepens around SP and pushes what is below it down): solve on the
+            # rising branch
+            top = int(np.argmax(vals))
+            above = np.nonzero(vals[: top + 1] >= target)[0]
+            if above.size == 0:
+                sf = float(grid[top])
+            elif above[0] == 0:
+                sf = 0.0
+            else:
+                k = int(above[0])
+                fine = np.linspace(grid[k - 1], grid[k], 257)
+                fv = f(fine)
+                j = max(1, int(np.searchsorted(fv, target)))
+                j = min(j, len(fine) - 1)
+                t = (target - fv[j - 1]) / max(fv[j] - fv[j - 1], 1e-15)
+                sf = float(fine[j - 1] + np.clip(t, 0, 1) * (fine[j] - fine[j - 1]))
+        D = math.expm1(sf)
+        r.update(sf=sf, t1_used=t1, midtone=m, sp=sp)
+        return lambda x: cv.ghs(s1(x), D, b, sp, lp, hp)
 
 
 class Arcsinh(Stretch):
@@ -492,7 +584,7 @@ class HistogramTarget(Stretch):
 
 # ==========================================================================
 REGISTRY: dict[str, Stretch] = {s.key: s for s in (
-    STF(), Statistical(), GHS(), HyperMetric(), Arcsinh(), Arcsinh2Point(),
+    STF(), Statistical(), GHS(), StatGHS(), HyperMetric(), Arcsinh(), Arcsinh2Point(),
     MaskedStretch(), RootRNC(), Log(), CLHE(), HistogramTarget(),
     HistogramTransform(), Linear(),
 )}
@@ -501,7 +593,7 @@ DEFAULT_GALLERY: list[tuple[str, dict, str | None]] = [
     ("stf", {"target": 0.18}, "STF linked"),
     ("ghs", {"saturation": 1.3}, "GHS vivid"),
     ("stat", {}, None),
-    ("ghs", {}, None),
+    ("statghs", {}, None),
     ("hms", {}, None),
     ("asinh", {}, None),
     ("asinh2", {}, None),

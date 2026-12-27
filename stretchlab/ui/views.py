@@ -8,6 +8,13 @@ those pixels in a worker, resamples to device resolution, and blits 1:1.
 While a new frame is computing, the previous frame is drawn transformed to
 the current pan/zoom, so interaction never waits for computation.
 
+Accurate preview (default): the stretched level is ``OVERSAMPLE`` levels finer
+than the display, within a pixel budget, and the stretched pixels are averaged
+down to the screen.  Stretching binned (averaged) linear data instead makes
+stars bigger and the sky smoother than the real image, because a stretch is a
+concave curve: on the M45 test image the fast preview showed 4-5x more star
+pixels than the full-resolution result (docs/SIDEBYSIDE.md).
+
 ``ViewGrid`` lays out one view per variant. Views share one ``ViewState`` in
 sync mode, so zooming/panning any tile compares the same region everywhere.
 """
@@ -25,6 +32,9 @@ from .. import engine, starsep
 
 MARGIN = 0.12          # extra crop around the visible rect (fraction of span)
 MAX_SCALE = 32.0
+OVERSAMPLE = 2         # accurate preview: stretch this many pyramid levels finer
+BUDGET = 12_000_000    # ... but at most this many source pixels per frame
+BUDGET_LAYERS = 4_000_000   # star-separated frames do three table passes
 
 
 class ViewState(QObject):
@@ -66,13 +76,10 @@ def _render_layers_job(arr, sarr, plan, out_w, out_h, dpr, rect):
 
 
 def _finish(buf, out_w, out_h, rect, t0):
-    img = _qimage(buf)
     h, w = buf.shape[:2]
-    if out_w < w * 0.98 or out_h < h * 0.98:          # downsample in the worker
-        img = img.scaled(max(1, out_w), max(1, out_h), Qt.AspectRatioMode.IgnoreAspectRatio,
-                         Qt.TransformationMode.SmoothTransformation)
-    else:
-        img = img.copy()                                # detach from numpy buffer
+    if out_w < w * 0.98 or out_h < h * 0.98:          # average down in the worker
+        buf = engine.area_resize(buf, max(1, out_w), max(1, out_h))
+    img = _qimage(buf).copy()                           # detach from numpy buffer
     img.setDevicePixelRatio(1.0)
     return img, rect, (time.perf_counter() - t0) * 1e3
 
@@ -175,7 +182,9 @@ class ImageView(QWidget):
         mx, my = hw * 2 * MARGIN, hh * 2 * MARGIN
         box = (cx - hw - mx, cy - hh - my, cx + hw + mx, cy + hh + my, s * dpr)
         maxl = None if sl is None else min(len(img.levels), len(sl.levels)) - 1
-        arr, rect = img.region(*box, max_level=maxl)
+        over = OVERSAMPLE if self.session.accurate_preview else 0
+        budget = BUDGET if sl is None else BUDGET_LAYERS
+        arr, rect = img.region(*box, max_level=maxl, oversample=over, budget=budget)
         if arr is None:
             self._img = None
             self.update()
@@ -184,7 +193,7 @@ class ImageView(QWidget):
         out_h = int(round((rect[3] - rect[1]) * s * dpr))
         self._busy = True
         if sl is not None:
-            sarr, _ = sl.region(*box, max_level=maxl)
+            sarr, _ = sl.region(*box, max_level=maxl, oversample=over, budget=budget)
             self.session.submit(_render_layers_job, arr, sarr, plan, out_w, out_h, dpr, rect,
                                 on_done=self._done, on_error=self._failed)
         else:
@@ -342,6 +351,7 @@ class ViewGrid(QWidget):
         session.imageChanged.connect(self._on_image)
         session.referenceChanged.connect(self._on_reference)
         session.layersChanged.connect(self._on_layers)
+        session.previewChanged.connect(self._on_layers)
 
     def _state_for(self, uid: int) -> ViewState:
         if self.sync:

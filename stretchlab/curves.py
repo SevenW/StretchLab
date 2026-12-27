@@ -143,6 +143,32 @@ def ghs(x, D: float, b: float, SP: float = 0.0, LP: float = 0.0, HP: float = 1.0
     return (y - y0) / (y1 - y0)
 
 
+def ghs_point(x: float, D, b: float, SP: float = 0.0, LP: float = 0.0, HP: float = 1.0):
+    """GHS output of one input value ``x`` for an array of stretch amounts ``D``
+    (same curve as :func:`ghs`, vectorized over D for fast auto-solving)."""
+    D = np.atleast_1d(np.asarray(D, np.float64))
+    x = min(max(float(x), 0.0), 1.0)
+    SP = min(max(SP, 0.0), 1.0)
+    LP = min(max(LP, 0.0), SP)
+    HP = min(max(HP, SP), 1.0)
+    Dp = np.maximum(D, 1e-9)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        a2, s2 = -_ghs_T(SP - LP, Dp, b), _ghs_dT(SP - LP, Dp, b)
+        a3, s3 = _ghs_T(HP - SP, Dp, b), _ghs_dT(HP - SP, Dp, b)
+        if x < LP:
+            y = s2 * (x - LP) + a2
+        elif x < SP:
+            y = -_ghs_T(SP - x, Dp, b)
+        elif x < HP:
+            y = _ghs_T(x - SP, Dp, b)
+        else:
+            y = s3 * (x - HP) + a3
+        y0 = s2 * (0.0 - LP) + a2
+        y1 = s3 * (1.0 - HP) + a3
+        out = (y - y0) / (y1 - y0)
+    return np.where(D < 1e-9, x, out)
+
+
 # --------------------------------------------------------------------------
 # asinh family, log, power
 # --------------------------------------------------------------------------

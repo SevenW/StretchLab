@@ -33,6 +33,7 @@ SHORTCUTS = """
 <tr><td><b>Backspace</b></td><td>previous gallery</td></tr>
 <tr><td><b>Ctrl+D / Del</b></td><td>duplicate / remove variant</td></tr>
 <tr><td><b>L</b></td><td>toggle synchronized zoom</td></tr>
+<tr><td><b>A</b></td><td>accurate ↔ fast preview (zoomed out: stretch, then average down)</td></tr>
 <tr><td><b>Ctrl+E</b></td><td>export selected at full resolution</td></tr>
 <tr><td colspan=2><br><i>with a starless layer (Stars menu)</i></td></tr>
 <tr><td><b>Ctrl+Shift+O</b></td><td>load the starless layer of the open image</td></tr>
@@ -179,6 +180,15 @@ class MainWindow(QMainWindow):
         self.a_sync.setChecked(True)
         self.a_overlay = self._act("Tile labels", self._overlay, "I", mv, checkable=True)
         self.a_overlay.setChecked(True)
+        mv.addSeparator()
+        self.a_accurate = self._act(
+            "Accurate preview", self._accurate, "A", mv,
+            "Stretch finer pyramid levels and average down on screen, as Siril and the exported "
+            "image look. Off: stretch the binned pyramid - faster, but stars look bigger",
+            checkable=True)
+        on = self.settings.value("accurate_preview", True, type=bool)
+        self.a_accurate.setChecked(on)
+        s.set_accurate_preview(on)
         self._act("Previous variant", lambda: s.select_step(-1), "Left")
         self._act("Next variant", lambda: s.select_step(1), "Right")
 
@@ -266,6 +276,11 @@ class MainWindow(QMainWindow):
 
     def _sync(self):
         self.grid.set_sync(self.a_sync.isChecked())
+
+    def _accurate(self):
+        on = self.a_accurate.isChecked()
+        self.settings.setValue("accurate_preview", on)
+        self.session.set_accurate_preview(on)
 
     def _overlay(self):
         for w in self.grid.views.values():

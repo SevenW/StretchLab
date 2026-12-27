@@ -79,6 +79,7 @@ class Session(QObject):
     selectionChanged = Signal(int)
     referenceChanged = Signal()
     layersChanged = Signal()          # starless layer loaded / removed / pyramid ready
+    previewChanged = Signal()         # accurate <-> fast preview
     message = Signal(str)
     busy = Signal(bool)
 
@@ -102,6 +103,16 @@ class Session(QObject):
         self._uids = itertools.count(1)
         self._jobs = 0
         self.siril = None
+        # accurate preview: stretch finer pyramid levels and average down on screen
+        # (Siril order), instead of stretching binned linear data (fast)
+        self.accurate_preview = True
+
+    def set_accurate_preview(self, on: bool):
+        if bool(on) != self.accurate_preview:
+            self.accurate_preview = bool(on)
+            self.previewChanged.emit()
+            self.message.emit("Accurate preview: stretch, then average down (as exported)" if on
+                              else "Fast preview: stretch the binned pyramid (stars look bigger)")
 
     # ------------------------------------------------------------------ jobs
     def submit(self, fn, *args, on_done=None, on_error=None, track=False):
