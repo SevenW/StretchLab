@@ -1,8 +1,131 @@
 # StretchLab
 
-StretchLab is a tool for stretching linear astrophotos. It generates many stretch variants at once (GHS, MTF/STF, Statistical, VeraLux, arcsinh and more), scores and compares them side by side, and then lets you fine-tune the one you pick. It runs in Python with GPU acceleration (CUDA, or MPS on macOS) and exchanges images with Siril through sirilpy.
+StretchLab is a tool for stretching linear astrophotos.
 
-Status: research phase. See [docs/RESEARCH.md](docs/RESEARCH.md).
+- **Generate:** a dozen stretch variants at once (STF, Statistical, GHS, VeraLux-style HyperMetric, arcsinh, masked stretch, root, log, histogram-target, …).
+- **Compare:** see them side by side with synchronized zoom and pan, objective quality metrics and a score.
+- **Refine:** sweep a parameter grid around the one you like, then fine-tune it with live sliders.
+- **Use the result:** export at full resolution, or send it back to Siril.
+
+Status: **v0.1, first working version.** See [docs/RESEARCH.md](docs/RESEARCH.md) for the background research.
+
+## Quick start (Windows)
+
+```bat
+python -m venv %USERPROFILE%\.venvs\stretchlab
+%USERPROFILE%\.venvs\stretchlab\Scripts\python -m pip install -r requirements.txt
+run_stretchlab.bat                 &rem or: run_stretchlab.bat path\to\stack.fit
+```
+
+- Put the virtual environment on a local disk, not on a network share: PySide6 and numba import much faster from there.
+- `run_stretchlab.bat --demo` opens a synthetic linear test image (nebula, galaxy and stars).
+
+**macOS / Linux:** same steps, using `python3 -m venv ~/.venvs/stretchlab` and `~/.venvs/stretchlab/bin/python -m stretchlab`.
+
+**Optional extras:**
+- `pip install torch` adds GPU export (CUDA, or Apple Silicon MPS).
+- `pip install xisf` adds XISF input.
+
+## Using it
+
+1. **Open** a linear (unstretched) image: FITS (8/16/32-bit int, 32/64-bit float, `.fz` via astropy), XISF, TIFF, PNG or JPG. You can also drag a file onto the window.
+2. The **gallery** shows 12 default stretches. Each tile shows a score (top right) and metrics (bottom): sky level, sky noise, crushed shadows and blown highlights.
+3. **Zoom** with the mouse wheel and **pan** by dragging. All tiles follow, so you compare the same stars, the same faint dust and the same core. Press `1` for 100 %, `0` to fit.
+4. **Click** a tile to select it. The right panel shows its algorithm and parameters, its transfer curve on a log axis over the input histogram, and its output histogram.
+5. **Refine:**
+   - Parameters marked **auto** are solved from image statistics every time anything changes. For example, change GHS `b` and the sky stays on the target level.
+   - Untick *auto* to set a value by hand.
+   - `S` replaces the gallery with a 3×3 **sweep** over the two main parameters of the selected stretch. `Backspace` goes back.
+   - `R` ranks the gallery by score.
+   - `Ctrl+D` duplicates the selected variant, so you can fine-tune the copy next to the original.
+6. **Focus mode** (`F`, `Enter` or double-click) shows the selected variant large. `←` and `→` step through the variants, which works as a blink comparison. Hold `Space` to see the plain STF autostretch as a reference.
+7. **Export** (`Ctrl+E`) renders the full-resolution image with high-precision tables. Formats: TIFF 16-bit, FITS 32-bit float, PNG, JPG.
+
+Colour handling applies to every stretch (*Colour* group):
+- **linked:** the same curve on R, G and B.
+- **unlinked:** a separate curve per channel, which neutralizes colour casts.
+- **luminance:** colour-preserving. The luminance is stretched and the RGB ratios are kept. Pixels that would go out of range are handled with Siril-style *rgbblend*, and highlights can optionally converge to white.
+
+The *Finish* group adds saturation, contrast and output black level.
+
+## Stretches
+
+| Stretch | Idea | Auto parameter |
+|---|---|---|
+| STF Autostretch | Siril/PixInsight screen-transfer: black point at median − 2.8σ, MTF | midtone to target sky |
+| Statistical Stretch | SetiAstro/Siril: lower-half MAD black point, MTF to target median, curves boost | midtone |
+| Generalized Hyperbolic | Payne & Cranfield GHS: all `b` families, SP/LP/HP | symmetry point = sky, stretch factor to target |
+| HyperMetric (VeraLux-style) | asinh(Dx+b) on percentile-anchored luminance, highlights to white | log D to target |
+| Arcsinh | asinh(βx)/asinh(β), colour preserving (Lupton 2004, Siril) | β to target |
+| Arcsinh 2-point | β and white point solved for a sky target *and* a bright-percentile target, soft shoulder | β |
+| Masked Stretch | many small self-masked MTF steps: faint signal lifted, stars barely bloat | per-step midtone |
+| Root (RNC-style) | root stretch with sky re-zeroing per pass (after R. N. Clark) | – |
+| Logarithmic | ln(1+ax)/ln(1+a) | a to target |
+| Contrast-limited equalization | base MTF plus global CLHE blend, sky re-anchored to the target | midtone |
+| Histogram Target (OT) | maps the histogram onto a target shape: Gaussian sky of width *s* (sets visible noise directly) plus an exponential tail | sky fraction |
+| Histogram Transformation | manual shadows / midtones / highlights | STF values |
+| Linear | black and white point only (reference) | – |
+
+All algorithms are implemented from the published equations. No third-party code was copied; see [THIRD_PARTY.md](THIRD_PARTY.md) for credits.
+
+## Why it is fast
+
+Every stretch is a 1-D curve, plus a black point and optional luminance colour handling. StretchLab exploits that.
+
+- **Curves become lookup tables.** Each curve is evaluated on about 8 k knots, which are dense near the sky level. The knots are interpolated into a 2¹⁸-entry table (2²⁰ for export) and fused with the finishing curve straight into 8-bit display values. Preparing a variant takes about 5–40 ms.
+- **Viewports stretch only what they show.** A resolution pyramid (2×2 binning) is built in the background. Each tile takes the pyramid level that matches its zoom, crops the visible area plus a margin, and stretches only those pixels. The work is done by nogil numba kernels split over CPU threads, then downsampled to device resolution in the worker and blitted 1:1.
+- **Interaction never waits.** While a new frame is computing, the previous frame is drawn transformed to the current pan or zoom. Every producer uses *latest-wins coalescing*, so a slider drag never builds up a queue of stale work.
+- **Statistics come from a strided sample.** Medians, MAD and percentiles use about 1 M full-resolution pixels, so the noise-based black points behave like Siril's.
+- **The FITS reader is custom.** It does one read plus a byte-swap, flip and convert step in parallel row bands.
+- **The GPU is used for full-resolution export only** (PyTorch, CUDA/MPS, used when available), since previews are already only milliseconds of CPU work.
+
+Measured on a 4-core / 8-thread Intel laptop CPU with no GPU (local SSD):
+
+| | 6 MP demo | 60 MP (9000×6000×3) |
+|---|---|---|
+| FITS load (16-bit or float) | 0.2 s | 2.0 s |
+| first tiles visible / full 12-tile gallery | ~1.5 s | 2.9 s / 3.1 s |
+| slider change → prepare / render 1:1 focus view | 15 ms / 25 ms | 12 ms / 40 ms |
+| full-resolution export: stretch + write TIFF | 0.1 s + 0.3 s | 1.6 s + 2.7 s |
+
+## Siril
+
+Siril keeps image rows in FITS order (bottom row first). StretchLab flips them on load and flips them back on save and send.
+
+**With Siril ≥ 1.4 (Python scripting):**
+1. Add the [siril/](siril/) folder to Siril's script directories (Preferences → Scripts).
+2. Run **StretchLab** from the Scripts menu. It opens the current image.
+3. Pick a variant and use **Send to Siril**. You can undo in Siril.
+
+**Without the script:** save the linear stack from Siril as FITS and open it here.
+
+> The sirilpy bridge is written against the documented API but **has not yet been tested with a live Siril**.
+
+## Project layout
+
+```
+stretchlab/
+  curves.py       transfer-curve math (MTF, GHS, asinh, HyperMetric, masked, …)
+  stretches.py    stretch registry: parameters, auto-solvers, sweeps, default gallery
+  engine.py       curve → LUT preparation; numba/numpy apply kernels
+  stats.py        robust statistics on a strided sample
+  metrics.py      quality metrics + heuristic score
+  image.py        image + resolution pyramid, viewport region selection
+  fileio.py       FITS (fast reader/writer), TIFF, XISF, PNG/JPG
+  gpu.py          optional torch backend for full-resolution export
+  siril_bridge.py sirilpy round-trip
+  demo.py         synthetic linear test image
+  ui/             PySide6 app: session (threads), views (synced tiles), panels, main window
+siril/StretchLab.py   Siril script launcher
+tests/test_core.py    python -m unittest discover -s tests -v
+```
+
+## Known limitations / next steps
+
+- The score is a transparent heuristic: sky level, noise budget, crushed and blown pixels, colour cast, entropy. It is not an aesthetic judgment. The plan is to learn the user's preference from their picks.
+- No local operations yet: no CLAHE with tiles, no star-separated stretch through StarNet, no masks.
+- The Siril bridge and the CUDA/MPS paths are untested on real hardware. The torch code path *is* unit-tested against the CPU result using torch on the CPU.
+- The demo image is synthetic and very Hα-dominant, so luminance-mode stretches look deep red on it.
 
 ## License
 

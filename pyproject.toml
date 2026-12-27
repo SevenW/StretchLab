@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stretchlab"
+dynamic = ["version"]
+description = "Generate, compare and fine-tune many astrophoto stretches at once"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "PySide6>=6.5",
+    "numba>=0.58",       # fused CPU kernels (optional at runtime, numpy fallback)
+    "astropy>=5.0",      # compressed / unusual FITS fallback
+    "tifffile>=2023.1",  # 16-bit TIFF in/out
+]
+
+[project.optional-dependencies]
+gpu = ["torch>=2.1"]     # CUDA / Apple MPS for full-resolution export
+xisf = ["xisf>=0.9"]     # PixInsight XISF input (GPL-3.0)
+
+[project.scripts]
+stretchlab = "stretchlab.ui.mainwindow:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "stretchlab.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["stretchlab*"]
