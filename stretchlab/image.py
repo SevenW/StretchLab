@@ -66,12 +66,17 @@ class AstroImage:
             self.levels.append(lv)
         self.pyramid_ready = True
 
-    def region(self, x0: float, y0: float, x1: float, y1: float, device_scale: float):
+    def region(self, x0: float, y0: float, x1: float, y1: float, device_scale: float,
+               max_level: int | None = None):
         """Pixels covering image rect [x0,x1)×[y0,y1) for display at ``device_scale``
         (device px per image px).  Returns (array (C,h,w) view, (ix0, iy0, ix1, iy1))
-        where the second tuple is the exact image-space rect the array covers."""
+        where the second tuple is the exact image-space rect the array covers.
+        ``max_level`` caps the pyramid level, so aligned layers whose pyramids are
+        at different stages of building still return the same pixels."""
         want = 0 if device_scale >= 1 else int(round(math.log2(1.0 / device_scale)))
         lvl = min(want, len(self.levels) - 1)
+        if max_level is not None:
+            lvl = max(0, min(lvl, max_level))
         stride = 2 ** (want - lvl)              # pyramid not built yet: decimate
         f = 2 ** lvl
         src = self.levels[lvl]

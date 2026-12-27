@@ -24,6 +24,13 @@ def _fractal(h, w, beta, rng):
 
 
 def make_demo(h: int = 2000, w: int = 3000, seed: int = 7) -> np.ndarray:
+    return make_demo_pair(h, w, seed, starless=False)[0]
+
+
+def make_demo_pair(h: int = 2000, w: int = 3000, seed: int = 7, starless: bool = True):
+    """(full, starless) linear images.  The starless layer is the exact ground
+    truth: the same sky, nebula and galaxy with the same noise realization, only
+    without the stars (and without their shot noise)."""
     rng = np.random.default_rng(seed)
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     img = np.zeros((3, h, w), np.float32)
@@ -57,6 +64,8 @@ def make_demo(h: int = 2000, w: int = 3000, seed: int = 7) -> np.ndarray:
         img[c] += disk * k
     del xx, yy, u, v, r, dx, dy, env, env2, fr, fr2, ha, oiii, sky
 
+    clean = img.copy() if starless else None
+
     # stars
     n = int(h * w / 1500)
     px, py = rng.uniform(0, w, n), rng.uniform(0, h, n)
@@ -78,7 +87,10 @@ def make_demo(h: int = 2000, w: int = 3000, seed: int = 7) -> np.ndarray:
             img[c, ya:yb, xa:xb] += (f * col[c]) * prof
 
     # noise: read noise + shot noise
-    noise = 0.00045 + 0.006 * np.sqrt(np.clip(img, 0, None))
-    img += rng.standard_normal(img.shape, dtype=np.float32) * noise * 0.6
+    z = rng.standard_normal(img.shape, dtype=np.float32)
+    img += z * (0.00045 + 0.006 * np.sqrt(np.clip(img, 0, None))) * 0.6
     np.clip(img, 0, 1, out=img)
-    return img
+    if clean is not None:
+        clean += z * (0.00045 + 0.006 * np.sqrt(np.clip(clean, 0, None))) * 0.6
+        np.clip(clean, 0, 1, out=clean)
+    return img, clean

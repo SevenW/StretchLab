@@ -21,7 +21,7 @@ from PySide6.QtCore import QObject, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
-from .. import engine
+from .. import engine, starsep
 
 MARGIN = 0.12          # extra crop around the visible rect (fraction of span)
 MAX_SCALE = 32.0
@@ -57,7 +57,15 @@ def _qimage(buf: np.ndarray) -> QImage:
 
 def _render_job(arr, prep, out_w, out_h, dpr, rect):
     t0 = time.perf_counter()
-    buf = engine.apply(arr, prep)
+    return _finish(engine.apply(arr, prep), out_w, out_h, rect, t0)
+
+
+def _render_layers_job(arr, sarr, plan, out_w, out_h, dpr, rect):
+    t0 = time.perf_counter()
+    return _finish(starsep.render(arr, sarr, plan), out_w, out_h, rect, t0)
+
+
+def _finish(buf, out_w, out_h, rect, t0):
     img = _qimage(buf)
     h, w = buf.shape[:2]
     if out_w < w * 0.98 or out_h < h * 0.98:          # downsample in the worker
@@ -133,11 +141,17 @@ class ImageView(QWidget):
         s, cx, cy = self.effective()
         return (pos.x() - self.width() / 2) / s + cx, (pos.y() - self.height() / 2) / s + cy
 
-    def _prepared(self):
-        if self.session.reference_active and self.selected and self.session.reference is not None:
-            return self.session.reference
-        v = self.session.variant(self.uid)
-        return v.prepared if v else None
+    def _plan(self):
+        """(prepared, star-separated plan or None, label override or None)."""
+        s = self.session
+        if s.reference_active and self.selected and s.reference is not None:
+            return s.reference, None, "REFERENCE (STF)"
+        if s.flip_active and self.selected and s.flip is not None and s.flip[0] == self.uid:
+            return s.flip[1], s.flip[2], s.flip[3]
+        v = s.variant(self.uid)
+        if v is None:
+            return None, None, None
+        return v.prepared, (v.plan if s.starless is not None else None), None
 
     # --------------------------------------------------------------- render
     def request(self, *_):
@@ -146,11 +160,12 @@ class ImageView(QWidget):
         if self._busy:
             self._dirty = True
             return
-        prep = self._prepared()
+        prep, plan, _ = self._plan()
         if prep is None:
             self.update()
             return
         img = self.session.image
+        sl = self.session.starless if plan is not None else None
         s, cx, cy = self.effective()
         W, H = self.width(), self.height()
         if W < 2 or H < 2:
@@ -158,7 +173,9 @@ class ImageView(QWidget):
         dpr = self.devicePixelRatioF()
         hw, hh = W / (2 * s), H / (2 * s)
         mx, my = hw * 2 * MARGIN, hh * 2 * MARGIN
-        arr, rect = img.region(cx - hw - mx, cy - hh - my, cx + hw + mx, cy + hh + my, s * dpr)
+        box = (cx - hw - mx, cy - hh - my, cx + hw + mx, cy + hh + my, s * dpr)
+        maxl = None if sl is None else min(len(img.levels), len(sl.levels)) - 1
+        arr, rect = img.region(*box, max_level=maxl)
         if arr is None:
             self._img = None
             self.update()
@@ -166,8 +183,13 @@ class ImageView(QWidget):
         out_w = int(round((rect[2] - rect[0]) * s * dpr))
         out_h = int(round((rect[3] - rect[1]) * s * dpr))
         self._busy = True
-        self.session.submit(_render_job, arr, prep, out_w, out_h, dpr, rect, on_done=self._done,
-                            on_error=self._failed)
+        if sl is not None:
+            sarr, _ = sl.region(*box, max_level=maxl)
+            self.session.submit(_render_layers_job, arr, sarr, plan, out_w, out_h, dpr, rect,
+                                on_done=self._done, on_error=self._failed)
+        else:
+            self.session.submit(_render_job, arr, prep, out_w, out_h, dpr, rect,
+                                on_done=self._done, on_error=self._failed)
 
     def _done(self, res):
         if not self._alive:
@@ -215,7 +237,11 @@ class ImageView(QWidget):
         f.setPointSizeF(max(7.5, min(10.0, self.width() / 45)))
         p.setFont(f)
         fm = p.fontMetrics()
-        name = "REFERENCE (STF)" if (self.session.reference_active and self.selected) else v.name
+        _, _, override = self._plan()
+        name = override or v.name
+        tag = starsep.LAYER_TAGS.get(v.layer) if self.session.starless is not None else None
+        if tag and not override:
+            name = f"{name} · {tag}"
         pad = 4
         tw = fm.horizontalAdvance(name) + 2 * pad
         p.fillRect(QRectF(0, 0, tw, fm.height() + 2 * pad), QColor(0, 0, 0, 150))
@@ -233,6 +259,8 @@ class ImageView(QWidget):
             if self.width() > 260:
                 line = (f"bg {m['bg']:.2f}  lift {m['lift']:.2f}  noise {m['noise']:.3f}  "
                         f"crush {100 * m['crushed']:.1f}%  blown {100 * m['blown']:.2f}%")
+                if "star_area" in m and self.width() > 340:
+                    line += f"  stars {100 * m['star_area']:.1f}%"
                 lw = fm.horizontalAdvance(line) + 2 * pad
                 y = self.height() - fm.height() - 2 * pad
                 p.fillRect(QRectF(0, y, lw, fm.height() + 2 * pad), QColor(0, 0, 0, 130))
@@ -313,6 +341,7 @@ class ViewGrid(QWidget):
                                        if uid in self.views else None)
         session.imageChanged.connect(self._on_image)
         session.referenceChanged.connect(self._on_reference)
+        session.layersChanged.connect(self._on_layers)
 
     def _state_for(self, uid: int) -> ViewState:
         if self.sync:
@@ -441,5 +470,10 @@ class ViewGrid(QWidget):
     def _on_reference(self):
         w = self.current_view()
         if w is not None:
+            w.request()
+            w.update()
+
+    def _on_layers(self):
+        for w in self.views.values():
             w.request()
             w.update()

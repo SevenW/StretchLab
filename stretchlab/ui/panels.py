@@ -12,8 +12,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGr
                                QGroupBox, QHBoxLayout, QLabel, QPushButton, QScrollArea,
                                QSizePolicy, QSlider, QSpinBox, QVBoxLayout, QWidget)
 
-from .. import engine
-from ..stretches import REGISTRY, Param
+from .. import engine, starsep
+from ..stretches import COMMON_PARAMS, REGISTRY, Param
 
 STEPS = 1000
 
@@ -136,11 +136,15 @@ class CurvePlot(QWidget):
         self.session = session
         self.prep = None
         self.metrics = None
+        self.stats = None
+        self.star_prep = None
         self.setMinimumHeight(250)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
-    def set_data(self, prep, metrics):
-        self.prep, self.metrics = prep, metrics
+    def set_data(self, prep, metrics, stats=None, star_prep=None):
+        """``stats``: statistics of the layer the curve acts on (default: the image);
+        ``star_prep``: star curve of a star-separated variant, drawn dashed."""
+        self.prep, self.metrics, self.stats, self.star_prep = prep, metrics, stats, star_prep
         self.update()
 
     def paintEvent(self, _):
@@ -160,7 +164,8 @@ class CurvePlot(QWidget):
         if img is None or self.prep is None:
             p.end()
             return
-        lo = img.stats.LOG_LO
+        stats = self.stats or img.stats
+        lo = stats.LOG_LO
         lmin, lmax = math.log10(lo), 0.0
 
         def X(v):
@@ -175,7 +180,7 @@ class CurvePlot(QWidget):
             p.drawText(QPointF(x - 10, top.bottom() + 10), f"1e{e}" if e < 0 else "1")
             p.setPen(QPen(QColor(48, 48, 54), 1, Qt.PenStyle.DotLine))
         # input histogram
-        edges, hist = img.stats.input_hist
+        edges, hist = stats.input_hist
         hv = np.sqrt(hist / max(hist.max(), 1))
         poly = QPolygonF([QPointF(top.left(), top.bottom())])
         for i, h in enumerate(hv):
@@ -186,30 +191,39 @@ class CurvePlot(QWidget):
         p.setBrush(QColor(90, 90, 100, 120))
         p.drawPolygon(poly)
         # markers: black point and sky median
-        med = float(np.mean([c.median for c in img.stats.channels]))
+        med = float(np.mean([c.median for c in stats.channels]))
         bp = float(self.prep.bp.mean())
         for v, col, name in ((bp, QColor(255, 150, 60), "bp"), (med, QColor(80, 200, 255), "sky")):
             if v > 0:
                 p.setPen(QPen(col, 1, Qt.PenStyle.DashLine))
                 p.drawLine(QPointF(X(v), top.top()), QPointF(X(v), top.bottom()))
-                p.drawText(QPointF(X(v) + 2, top.top() + 10 + (12 if name == "sky" else 0)), name)
+                p.drawText(QPointF(X(v) + 2, top.top() + 22 + (12 if name == "sky" else 0)), name)
         # curves
         xs = np.logspace(lmin, 0, 400)
-        ys = engine.curve_points(self.prep, xs)
-        fin = self.prep.fin_f
-        ys = fin[np.clip((ys * (len(fin) - 1)).astype(int), 0, len(fin) - 1)]
-        cols = ([QColor(240, 240, 240)] if ys.shape[0] == 1 else
-                [QColor(255, 90, 90), QColor(90, 230, 110), QColor(100, 150, 255)])
-        for k in range(ys.shape[0]):
-            path = QPainterPath()
-            for i, (x, y) in enumerate(zip(xs, ys[k])):
-                pt = QPointF(X(x), top.bottom() - y * top.height())
-                path.moveTo(pt) if i == 0 else path.lineTo(pt)
-            p.setPen(QPen(cols[k % len(cols)], 1.6))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawPath(path)
+        curves = [(self.prep, Qt.PenStyle.SolidLine)]
+        if self.star_prep is not None and self.star_prep is not self.prep:
+            curves.insert(0, (self.star_prep, Qt.PenStyle.DashLine))     # main curve on top
+        for prep, style in curves:
+            ys = engine.curve_points(prep, xs)
+            fin = prep.fin_f
+            ys = fin[np.clip((ys * (len(fin) - 1)).astype(int), 0, len(fin) - 1)]
+            cols = ([QColor(240, 240, 240)] if ys.shape[0] == 1 else
+                    [QColor(255, 90, 90), QColor(90, 230, 110), QColor(100, 150, 255)])
+            if style != Qt.PenStyle.SolidLine:
+                cols = [QColor(255, 210, 90)]
+            for k in range(ys.shape[0]):
+                path = QPainterPath()
+                for i, (x, y) in enumerate(zip(xs, ys[k])):
+                    pt = QPointF(X(x), top.bottom() - y * top.height())
+                    path.moveTo(pt) if i == 0 else path.lineTo(pt)
+                p.setPen(QPen(cols[k % len(cols)], 1.6, style))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawPath(path)
         p.setPen(QColor(150, 150, 150))
-        p.drawText(QPointF(top.left() + 4, top.top() + 10), "curve (log input)")
+        label = "curve (log input)"
+        if self.stats is not None and self.stats is not img.stats:
+            label = "starless curve + histogram" + (" · dashed: stars" if len(curves) > 1 else "")
+        p.drawText(QPointF(top.left() + 4, top.top() + 10), label)
         # output histogram
         if self.metrics is not None:
             oh = self.metrics["out_hist"].astype(np.float64)
@@ -296,12 +310,23 @@ class ParamsPanel(QWidget):
         session.variantUpdated.connect(self._updated)
         session.metricsUpdated.connect(self._updated)
         session.imageChanged.connect(lambda: self.show_variant(self.uid))
+        session.layersChanged.connect(self._layers_changed)
 
     # -------------------------------------------------------------------
     def _algo_changed(self, _):
         key = self.algo.currentData()
         if self.uid is not None and key:
             self.session.set_stretch(self.uid, key)
+
+    def _layers_changed(self):
+        self.key = None                     # force a rebuild: the Stars group comes and goes
+        self.show_variant(self.uid)
+
+    def _plot(self, v):
+        sl = self.session.starless
+        plan = v.plan if sl is not None else None
+        stats = sl.stats if (plan is not None and plan.s is not None) else None
+        self.plot.set_data(v.prepared, v.metrics, stats, plan.g if plan is not None else None)
 
     def show_variant(self, uid):
         v = self.session.variant(uid)
@@ -318,7 +343,7 @@ class ParamsPanel(QWidget):
         if rebuild:
             self._build(st)
         self._sync_values(v)
-        self.plot.set_data(v.prepared, v.metrics)
+        self._plot(v)
         self._info(v)
 
     def _build(self, st):
@@ -332,8 +357,11 @@ class ParamsPanel(QWidget):
         self.rows.clear()
         mono = self.session.image is not None and self.session.image.nch == 1
         groups: dict[str, QVBoxLayout] = {}
-        for prm in st.all_params():
+        extra = starsep.STAR_PARAMS if self.session.starless is not None else ()
+        for prm in st.params + extra + COMMON_PARAMS:
             if mono and prm.group == "Colour":
+                continue
+            if mono and prm.key == "sx_star_sat":
                 continue
             if prm.group not in groups:
                 box = QGroupBox(prm.group)
@@ -351,7 +379,7 @@ class ParamsPanel(QWidget):
     def _sync_values(self, v):
         res = v.prepared.resolved if v.prepared else {}
         for k, r in self.rows.items():
-            r.set_value(v.params.get(k), res.get(k))
+            r.set_value(v.params.get(k, starsep.STAR_DEFAULTS.get(k)), res.get(k))
 
     def _param_changed(self, key, value):
         if self.uid is not None:
@@ -365,7 +393,7 @@ class ParamsPanel(QWidget):
         for k, r in self.rows.items():
             if v.params.get(k) is None and k in res:
                 r.set_value(None, res[k])
-        self.plot.set_data(v.prepared, v.metrics)
+        self._plot(v)
         self._info(v)
 
     def _info(self, v):
@@ -374,10 +402,16 @@ class ParamsPanel(QWidget):
             self.info.setText("")
             return
         res = ", ".join(f"{k}={val:.4g}" for k, val in prep.resolved.items())
+        plan = v.plan if self.session.starless is not None else None
+        if plan is not None and plan.g is not None and plan.g is not prep:
+            res += " · star curve: " + ", ".join(f"{k}={val:.4g}"
+                                                  for k, val in plan.g.resolved.items())
+        stars = f" · star area {100 * m['star_area']:.2f}%" if "star_area" in m else ""
+        ms = plan.prep_ms if plan is not None else prep.prep_ms
         self.info.setText(
             f"<b>score {m['score']:.0f}</b> · sky {m['bg']:.3f} · lift {m['lift']:.3f} · "
             f"highlights {m['highlights']:.2f} · noise {m['noise']:.4f} · "
             f"crushed {100 * m['crushed']:.2f}% · blown {100 * m['blown']:.2f}% · "
             f"clipped {100 * m['clipped']:.1f}% · entropy {m['entropy']:.2f} · "
-            f"colour {m['colour']:.3f}<br><span style='color:#808080'>{res} · "
-            f"prepare {prep.prep_ms:.1f} ms</span>")
+            f"colour {m['colour']:.3f}{stars}<br><span style='color:#808080'>{res} · "
+            f"prepare {ms:.1f} ms</span>")

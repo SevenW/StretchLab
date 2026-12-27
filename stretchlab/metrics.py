@@ -27,9 +27,13 @@ COLOUR_MIN = 0.05         # colourfulness below this looks washed out (RGB only)
 
 def compute(stats: ImageStats, prep: Prepared) -> dict:
     raw = stats.metric_sample
-    out = apply_sample(raw, prep)                       # (C, n) final values
+    return from_output(raw, apply_sample(raw, prep), prep.weights)
+
+
+def from_output(raw: np.ndarray, out: np.ndarray, weights: np.ndarray) -> dict:
+    """Metrics from a (C, n) linear sample and its (C, n) final output values."""
     C = out.shape[0]
-    w = prep.weights[:C] / prep.weights[:C].sum()
+    w = weights[:C] / weights[:C].sum()
     lin = np.tensordot(w, raw, axes=1)
     lout = np.tensordot(w, out, axes=1)
     sky = lin <= np.median(lin)                         # darker half ≈ sky

@@ -34,6 +34,12 @@ SHORTCUTS = """
 <tr><td><b>Ctrl+D / Del</b></td><td>duplicate / remove variant</td></tr>
 <tr><td><b>L</b></td><td>toggle synchronized zoom</td></tr>
 <tr><td><b>Ctrl+E</b></td><td>export selected at full resolution</td></tr>
+<tr><td colspan=2><br><i>with a starless layer (Stars menu)</i></td></tr>
+<tr><td><b>Ctrl+Shift+O</b></td><td>load the starless layer of the open image</td></tr>
+<tr><td><b>X</b></td><td>all tiles: full-image stretch ↔ star-separated</td></tr>
+<tr><td><b>Hold B</b></td><td>flip the selected tile full ↔ star-separated (in-place A/B)</td></tr>
+<tr><td><b>P</b></td><td>A/B layers of selection: full · star-separated · starless · stars</td></tr>
+<tr><td><b>Shift+S</b></td><td>sweep star settings (star target × strength)</td></tr>
 </table>
 """
 
@@ -59,21 +65,26 @@ def dark_palette(app: QApplication):
 
 
 class SpaceFilter(QObject):
-    """Hold Space anywhere (except text inputs) to show the reference stretch."""
+    """Hold keys anywhere (except text inputs): Space shows the reference stretch,
+    B flips the selected tile between full-image and star-separated."""
 
     def __init__(self, session):
         super().__init__()
         self.session = session
+        self.keys = {Qt.Key.Key_Space: session.set_reference, Qt.Key.Key_B: session.set_flip}
 
     def eventFilter(self, obj, ev):
         t = ev.type()
-        if t in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) and ev.key() == Qt.Key.Key_Space:
+        if t in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) and ev.key() in self.keys:
+            if (t == QEvent.Type.KeyPress and ev.key() == Qt.Key.Key_B
+                    and ev.modifiers() & ~Qt.KeyboardModifier.KeypadModifier):
+                return False                     # Ctrl+B etc. stay free; release always ends a flip
             fw = QApplication.focusWidget()
             if isinstance(fw, (QLineEdit, QAbstractSpinBox)) or (
                     isinstance(fw, QComboBox) and fw.isEditable()):
                 return False
             if not ev.isAutoRepeat():
-                self.session.set_reference(t == QEvent.Type.KeyPress)
+                self.keys[ev.key()](t == QEvent.Type.KeyPress)
             return True
         return False
 
@@ -108,6 +119,8 @@ class MainWindow(QMainWindow):
         self._build_actions()
         session.message.connect(self.msg.setText)
         session.imageChanged.connect(self._title)
+        session.layersChanged.connect(self._title)
+        session.layersChanged.connect(self._star_actions)
         session.busy.connect(lambda b: self.setCursor(Qt.CursorShape.BusyCursor) if b
                              else self.unsetCursor())
         self.grid.activated.connect(lambda _: self.toggle_focus())
@@ -138,6 +151,7 @@ class MainWindow(QMainWindow):
         mf = mb.addMenu("&File")
         mv = mb.addMenu("&View")
         mg = mb.addMenu("&Gallery")
+        ms = mb.addMenu("&Stars")
         mh = mb.addMenu("&Help")
 
         a_open = self._act("Open…", self.open_dialog, "Ctrl+O", mf)
@@ -183,6 +197,26 @@ class MainWindow(QMainWindow):
         a_back = self._act("Previous gallery", s.back, "Backspace", mg)
         a_reset = self._act("Reset to default gallery", s.reset_gallery, "Ctrl+R", mg)
 
+        self._act("Load starless layer…", self.starless_dialog, "Ctrl+Shift+O", ms,
+                  "Linear starless version of the open image (StarNet++, StarXTerminator, …)")
+        self.a_sl_siril = self._act("Starless from Siril", s.starless_from_siril, None, ms,
+                                    "Use Siril's current image (e.g. after StarXTerminator) "
+                                    "as the starless layer")
+        self.a_sl_clear = self._act("Remove starless layer", s.clear_starless, None, ms)
+        ms.addSeparator()
+        self.a_starsep = self._act("Star-separated (all tiles)", s.toggle_star_separated, "X", ms,
+                                   "Stretch the starless layer on its own statistics and put the "
+                                   "stars back - or the classic full-image stretch")
+        self.a_layers = self._act("A/B layers of selected", lambda: s.layer_gallery(s.selected_uid),
+                                  "P", ms, "Gallery: full · star-separated · starless · stars "
+                                           "of the selected variant")
+        self.a_sweep_stars = self._act("Sweep star settings",
+                                       lambda: s.sweep(s.selected_uid, stars=True), "Shift+S", ms,
+                                       "3×3 grid over star target × star strength")
+        a_hold = QAction("Hold B: flip selected full ↔ star-separated", self)
+        a_hold.setEnabled(False)
+        ms.addAction(a_hold)
+
         self._act("Shortcuts", self.show_help, "F1", mh)
         self._act("About", self.about, None, mh)
 
@@ -203,14 +237,26 @@ class MainWindow(QMainWindow):
         for a in (a_fit, a_100, self.a_focus, self.a_sync):
             tb.addAction(a)
         tb.addSeparator()
+        self.a_starsep.setIconText("★ Star-sep")
+        self.a_layers.setIconText("A/B layers")
+        for a in (self.a_starsep, self.a_layers):
+            tb.addAction(a)
+        tb.addSeparator()
         tb.addAction(self.a_from_siril)
         tb.addAction(self.a_to_siril)
         self._siril_actions()
+        self._star_actions()
 
     def _siril_actions(self):
         on = self.session.siril is not None
         self.a_from_siril.setVisible(on)
         self.a_to_siril.setVisible(on)
+        self.a_sl_siril.setVisible(on)
+
+    def _star_actions(self):
+        on = self.session.starless is not None
+        for a in (self.a_starsep, self.a_layers, self.a_sweep_stars, self.a_sl_clear):
+            a.setEnabled(on)
 
     # ------------------------------------------------------------- slots
     def _zoom(self, scale):
@@ -234,8 +280,10 @@ class MainWindow(QMainWindow):
     def _title(self):
         img = self.session.image
         if img:
+            sl = self.session.starless
+            extra = f" + starless {sl.name}" if sl is not None else ""
             self.setWindowTitle(f"StretchLab {__version__} - {img.name} "
-                                f"({img.width}×{img.height}, {img.nch} ch)")
+                                f"({img.width}×{img.height}, {img.nch} ch){extra}")
 
     def _hover(self, uid, ix, iy):
         r = self.session.probe(self.session.variant(uid), ix, iy)
@@ -259,13 +307,28 @@ class MainWindow(QMainWindow):
             self.settings.setValue("lastdir", os.path.dirname(path))
             self.session.open_file(path)
 
+    def starless_dialog(self):
+        img = self.session.image
+        if img is None:
+            self.session.message.emit("Open the original (linear) image first")
+            return
+        path = img.meta.get("path")
+        d = os.path.dirname(path) if path else self.settings.value("lastdir", "")
+        path, _ = QFileDialog.getOpenFileName(self, f"Starless layer of {img.name}", d,
+                                              fileio.OPEN_FILTER)
+        if path:
+            self.session.open_starless(path)
+
     def export_dialog(self):
         v = self.session.selected
         if v is None or self.session.image is None:
             return
         d = self.settings.value("exportdir", self.settings.value("lastdir", ""))
         base = os.path.splitext(self.session.image.name)[0]
-        safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in v.name)
+        name = v.name
+        if self.session.starless is not None and v.layer != "full":
+            name += "_" + v.layer
+        safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in name)
         path, _ = QFileDialog.getSaveFileName(
             self, "Export stretched image", os.path.join(d, f"{base}_{safe}.tif"),
             "TIFF 16-bit (*.tif);;FITS 32-bit float (*.fits);;PNG 8-bit (*.png);;JPEG (*.jpg)")
@@ -312,6 +375,8 @@ def main(argv=None) -> int:
     ap.add_argument("image", nargs="?", help="linear image to open")
     ap.add_argument("--demo", action="store_true", help="open the synthetic demo image")
     ap.add_argument("--siril", action="store_true", help="connect to running Siril (sirilpy)")
+    ap.add_argument("--starless", help="linear starless layer of the image "
+                                       "(default: a starless_* file found next to the image)")
     args = ap.parse_args(argv)
 
     threading.Thread(target=engine.warmup, daemon=True).start()   # compile kernels early
@@ -335,7 +400,7 @@ def main(argv=None) -> int:
     if session.siril is not None:
         session.load_from_siril()
     elif args.image:
-        session.open_file(args.image)
+        session.open_file(args.image, starless=args.starless)
     elif args.demo:
         session.load_demo()
     return app.exec()

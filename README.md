@@ -6,6 +6,7 @@ StretchLab is a tool for stretching linear astrophotos.
 - **Compare:** see them side by side with synchronized zoom and pan, objective quality metrics and a score.
 - **Refine:** sweep a parameter grid around the one you like, then fine-tune it with live sliders.
 - **Use the result:** export at full resolution, or send it back to Siril.
+- **Star-separated (optional):** with a starless layer from StarNet++, StarXTerminator or SyQon, stretch the starless image on its own statistics, put the stars back with their own curve, and compare that A/B against the classic stretch. See [docs/STARLESS.md](docs/STARLESS.md).
 
 Status: **v0.1, first working version.** See [docs/RESEARCH.md](docs/RESEARCH.md) for the background research.
 
@@ -53,6 +54,17 @@ Colour handling applies to every stretch (*Colour* group):
 - **luminance:** colour-preserving. The luminance is stretched and the RGB ratios are kept. Pixels that would go out of range are handled with Siril-style *rgbblend*, and highlights can optionally converge to white.
 
 The *Finish* group adds saturation, contrast and output black level.
+
+## Star-separated stretching
+
+A curve steep enough to lift faint dust also lifts the wings of every star, so stars bloat, and in a star field the bright percentile that sets the white point lands on star cores. With a **linear starless layer** of the same image, StretchLab can stretch the starless image with any of its stretches, solved on the *starless* statistics, and put the stars back with their own curve (unscreen + screen, or subtract + add). The recombination is exact: with the same curve on both layers the result equals the classic stretch. On the M45 test crop, a gentle asinh star curve kept the nebula unchanged and cut the frame area covered by star light from 5.4–7.5 % to about 3 %.
+
+- Save the starless layer as `starless_<name>.fit` next to `<name>.fit` and it is loaded automatically. Or use Stars → *Load starless layer…* (`Ctrl+Shift+O`), or `--starless path`.
+- Nothing changes until you ask. `X` switches every tile between classic and star-separated, holding `B` flips the selected tile in place, `P` shows full · star-separated · starless · stars side by side, and `Shift+S` sweeps the star settings.
+- `run_stretchlab.sh compare <name>.fit` writes an A/B contact sheet, 100 % crops, a metrics table and an HTML viewer for all stretches and all starless layers.
+- `run_stretchlab.sh starnet <name>.fit` makes the linear starless layer with the StarNet CLI (2.0 or 2.5), like Siril's `starnet -stretch`.
+
+[docs/STARLESS.md](docs/STARLESS.md) has the background, the M45 results and the Siril steps for StarXTerminator, StarNet and SyQon.
 
 ## Stretches
 
@@ -122,16 +134,19 @@ stretchlab/
   fileio.py       FITS (fast reader/writer), TIFF, XISF, PNG/JPG
   gpu.py          optional torch backend for full-resolution export
   siril_bridge.py sirilpy round-trip
-  demo.py         synthetic linear test image
+  starsep.py      star-separated stretching: starless + stars plans, compose kernel, metrics
+  compare.py      CLI: A/B contact sheets + HTML viewer, full vs star-separated
+  starnet.py      CLI: linear starless layer with the StarNet command-line tool
+  demo.py         synthetic linear test image (with an exact starless layer)
   ui/             PySide6 app: session (threads), views (synced tiles), panels, main window
 siril/StretchLab.py   Siril script launcher
-tests/test_core.py    python -m unittest discover -s tests -v
+tests/                python -m unittest discover -s tests -v
 ```
 
 ## Known limitations / next steps
 
 - The score is a transparent heuristic: sky level, noise budget, faint-signal lift, highlight use, crushed and blown pixels, colourfulness, colour cast, entropy. It is not an aesthetic judgment. The plan is to learn the user's preference from their picks.
-- No local operations yet: no CLAHE with tiles, no star-separated stretch through StarNet, no masks.
+- No local operations yet: no CLAHE with tiles, no masks. Star-separated stretching needs a starless layer made by an external tool (see [docs/STARLESS.md](docs/STARLESS.md)).
 - The Siril bridge is untested with a live Siril. The MPS path is tested on an M1 Pro and matches the CPU to 1e-4. CUDA is untested on real hardware, but the torch code path is unit-tested against the CPU result.
 - The demo image is synthetic and very Hα-dominant, so luminance-mode stretches look deep red on it.
 
