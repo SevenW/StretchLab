@@ -35,3 +35,6 @@ secrets/
 data/
 models/
 output/
+
+# Per-platform virtual environments (run_stretchlab.bat / run_stretchlab.sh)
+.venv-*/

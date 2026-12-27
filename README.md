@@ -9,22 +9,28 @@ StretchLab is a tool for stretching linear astrophotos.
 
 Status: **v0.1, first working version.** See [docs/RESEARCH.md](docs/RESEARCH.md) for the background research.
 
-## Quick start (Windows)
+## Quick start
 
-```bat
-python -m venv %USERPROFILE%\.venvs\stretchlab
-%USERPROFILE%\.venvs\stretchlab\Scripts\python -m pip install -r requirements.txt
-run_stretchlab.bat                 &rem or: run_stretchlab.bat path\to\stack.fit
+Each platform has its own launcher and its own virtual environment inside the project folder, so one checkout (for example on a shared drive) can be used from a Windows laptop and a MacBook without the two interfering:
+
+| Platform | Launcher | Virtual environment |
+|---|---|---|
+| Windows | `run_stretchlab.bat` | `.venv-windows/` |
+| macOS | `./run_stretchlab.sh` (or `bash run_stretchlab.sh`) | `.venv-macos/` |
+| Linux | `./run_stretchlab.sh` | `.venv-linux/` |
+
+On first run a launcher creates its environment and installs `requirements.txt`. It reinstalls when `requirements.txt` changes. On Apple Silicon the macOS launcher also installs `torch`, so full-resolution export uses the Metal GPU (MPS).
+
+```
+run_stretchlab.bat path\to\stack.fit          # Windows
+./run_stretchlab.sh path/to/stack.fit          # macOS / Linux
+run_stretchlab.bat --demo                      # synthetic linear test image
 ```
 
-- Put the virtual environment on a local disk, not on a network share: PySide6 and numba import much faster from there.
-- `run_stretchlab.bat --demo` opens a synthetic linear test image (nebula, galaxy and stars).
-
-**macOS / Linux:** same steps, using `python3 -m venv ~/.venvs/stretchlab` and `~/.venvs/stretchlab/bin/python -m stretchlab`.
-
-**Optional extras:**
-- `pip install torch` adds GPU export (CUDA, or Apple Silicon MPS).
-- `pip install xisf` adds XISF input.
+- Needs Python 3.10 or newer. On macOS: `brew install python@3.12`.
+- Set `STRETCHLAB_VENV` to put the environment somewhere else, for example on a local disk if the project lives on a slow network share. Imports and the first install are much slower from a network drive.
+- The numba kernel cache is kept inside each environment, because compiled code is specific to the machine.
+- Optional extras: `pip install xisf` (XISF input) and, on Windows/Linux, `pip install torch` (CUDA export).
 
 ## Using it
 
