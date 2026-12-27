@@ -375,7 +375,8 @@ class ParamsPanel(QWidget):
             return
         res = ", ".join(f"{k}={val:.4g}" for k, val in prep.resolved.items())
         self.info.setText(
-            f"<b>score {m['score']:.0f}</b> · sky {m['bg']:.3f} · noise {m['noise']:.4f} · "
+            f"<b>score {m['score']:.0f}</b> · sky {m['bg']:.3f} · lift {m['lift']:.3f} · "
+            f"highlights {m['highlights']:.2f} · noise {m['noise']:.4f} · "
             f"crushed {100 * m['crushed']:.2f}% · blown {100 * m['blown']:.2f}% · "
             f"clipped {100 * m['clipped']:.1f}% · entropy {m['entropy']:.2f} · "
             f"colour {m['colour']:.3f}<br><span style='color:#808080'>{res} · "

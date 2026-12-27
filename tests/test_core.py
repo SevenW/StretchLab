@@ -97,6 +97,34 @@ class Engine(unittest.TestCase):
             y = float(engine.curve_points(prep, np.array([med]))[0, 0])
             self.assertAlmostEqual(y, 0.2, delta=0.01, msg=key)
 
+    def test_two_point_targets_hit(self):
+        """Single-knob curves with a bright target hit both the sky and the bright
+        anchor, stay monotone and never darken the white end."""
+        stats = self.img.stats
+        med = float(np.mean([c.median for c in stats.channels]))
+        for key, sky_key in (("asinh", "target"), ("log", "target"), ("hms", "target"),
+                             ("rnc", "sky")):
+            prep = engine.prepare(stats, key, {"color": "linked", sky_key: 0.17,
+                                               "hi": 0.85, "hi_pct": 99.5})
+            ns = stats.linked([float(b) for b in prep.bp])
+            bright = cv.bright_anchor(ns, 99.5) * (1 - prep.bp[0]) + prep.bp[0]
+            y = engine.curve_points(prep, np.array([med, bright]))[0]
+            self.assertAlmostEqual(float(y[0]), 0.17, delta=0.01, msg=key)
+            self.assertAlmostEqual(float(y[1]), 0.85, delta=0.02, msg=key)
+            curve = engine.curve_points(prep, X)[0]
+            self.assertTrue(_monotone(curve, 1e-6), key)
+            self.assertLessEqual(prep.resolved["white_point"], 1.0, key)
+
+    def test_root_reaches_sky_with_weak_root(self):
+        """A weak root cannot lift the sky on its own; the final MTF must."""
+        med = float(np.mean([c.median for c in self.img.stats.channels]))
+        for root in (1.5, 2.0, 5.0):
+            for hi in (0.0, 0.85):
+                prep = engine.prepare(self.img.stats, "rnc",
+                                      {"color": "linked", "root": root, "sky": 0.16, "hi": hi})
+                y = float(engine.curve_points(prep, np.array([med]))[0, 0])
+                self.assertAlmostEqual(y, 0.16, delta=0.01, msg=(root, hi))
+
     def test_numba_matches_numpy(self):
         if not engine.HAVE_NUMBA:
             self.skipTest("numba not installed")

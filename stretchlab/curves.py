@@ -175,18 +175,68 @@ def rnc_root(x, sky: float, rootpower: float, passes: int, sky_out: float):
     """Root stretch in the spirit of Roger N. Clark's rnc-color-stretch.
 
     Each pass applies y = x^(1/r) and then linearly re-zeroes the sky so it
-    lands on ``sky_out`` (white stays white).
+    lands on ``sky_out`` (1 stays 1).  Inputs above 1 (a white point below the
+    data maximum) are not clipped here; the caller rolls them off.
     """
     y = np.asarray(x, dtype=np.float64)
     s = float(sky)
     for _ in range(max(1, int(passes))):
-        y = np.power(np.clip(y, 0, 1), 1.0 / rootpower)
+        y = np.power(np.maximum(y, 0), 1.0 / rootpower)
         s = s ** (1.0 / rootpower)
         a = (s - sky_out) / (1 - sky_out)
         if a > 0:
-            y = np.clip((y - a) / (1 - a), 0, 1)
+            y = np.maximum((y - a) / (1 - a), 0)
             s = sky_out
     return y
+
+
+# --------------------------------------------------------------------------
+# two-point solving (sky target + bright target)
+# --------------------------------------------------------------------------
+
+KNEE = 0.8      # start of the soft highlight shoulder
+
+
+def shoulder(u, knee: float = KNEE):
+    """Identity below ``knee``, then a C1 exponential roll-off towards 1."""
+    u = np.asarray(u, dtype=np.float64)
+    sh = knee + (1 - knee) * -np.expm1(-(u - knee) / (1 - knee))
+    return np.where(u > knee, sh, u)
+
+
+def shoulder_inv(y: float, knee: float = KNEE) -> float:
+    if y <= knee:
+        return y
+    y = min(y, 1 - 1e-9)
+    return knee - (1 - knee) * math.log1p(-(y - knee) / (1 - knee))
+
+
+def bright_anchor(ns, pct: float) -> float:
+    """Normalized input level of the bright anchor percentile, kept well clear of
+    the sky so near-empty fields are not over-stretched to reach it."""
+    return max(ns.pct(pct), ns.median + 50.0 * ns.madn, 1.5 * ns.median, 1e-6)
+
+
+def two_point(fam, inv, sky: float, bright: float, t_sky: float, t_hi: float,
+              lo: float, hi: float, fixed: float | None = None):
+    """Solve a one-parameter curve family plus a white point w.
+
+    ``fam(x, t)`` is the curve (increasing in x, sky output increasing in t),
+    ``inv(u, t)`` its inverse in x.  The output curve is
+    ``shoulder(fam(x / w, t))``; w is chosen so ``bright`` lands on ``t_hi`` and
+    t so ``sky`` lands on ``t_sky``.  w never exceeds 1 (the white end is never
+    darkened); ``t_hi <= 0`` disables the bright target (w = 1).
+    Returns (t, w).
+    """
+    if t_hi <= 0:
+        w_of = lambda t: 1.0
+    else:
+        u_hi = shoulder_inv(t_hi)
+        w_of = lambda t: min(1.0, bright / max(float(inv(u_hi, t)), 1e-300))
+    if fixed is not None:
+        return fixed, w_of(fixed)
+    t = solve_increasing(lambda t: float(fam(sky / w_of(t), t)), t_sky, lo, hi)
+    return t, w_of(t)
 
 
 # --------------------------------------------------------------------------

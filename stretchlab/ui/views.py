@@ -231,7 +231,7 @@ class ImageView(QWidget):
             p.setPen(col)
             p.drawText(QPointF(self.width() - sw + pad, pad + fm.ascent()), sc)
             if self.width() > 260:
-                line = (f"bg {m['bg']:.2f}  noise {m['noise']:.3f}  "
+                line = (f"bg {m['bg']:.2f}  lift {m['lift']:.2f}  noise {m['noise']:.3f}  "
                         f"crush {100 * m['crushed']:.1f}%  blown {100 * m['blown']:.2f}%")
                 lw = fm.horizontalAdvance(line) + 2 * pad
                 y = self.height() - fm.height() - 2 * pad

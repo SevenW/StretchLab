@@ -65,6 +65,14 @@ def bp_sigma(cs: RobustStats, sigma: float, lower: bool = False) -> float:
     return float(min(max(cs.min, cs.median - sigma * noise, 0.0), 0.99))
 
 
+def _finish_two_point(base: Callable, w: float, hi: float) -> Callable:
+    """Apply the white point ``w`` and, when the bright target is on, the soft
+    shoulder that rolls everything above the white point off towards 1."""
+    if hi <= 0:
+        return base
+    return lambda x: cv.shoulder(base(np.asarray(x, np.float64) / w))
+
+
 class Stretch:
     key = ""
     name = ""
@@ -102,6 +110,16 @@ def _target(default):
 def _bp(default):
     return Param(BP_PARAM.key, BP_PARAM.label, BP_PARAM.lo, BP_PARAM.hi, default,
                  decimals=2, tip=BP_PARAM.tip)
+
+
+def _bright(hi: float = 0.85, pct: float = 99.5) -> tuple[Param, Param]:
+    """Second anchor for single-knob curves: a bright percentile (cluster, galaxy
+    core, nebula) lands on ``hi`` through an automatic white point, so the output
+    range is spent on the object instead of on star cores."""
+    return (Param("hi", "Bright target (0 = off)", 0.0, 0.95, hi,
+                  tip="Output level of the bright percentile; sets the white point. "
+                      "0 = classic curve with white at the data maximum"),
+            Param("hi_pct", "Bright percentile", 90.0, 99.999, pct, decimals=3))
 
 
 # ==========================================================================
@@ -198,22 +216,24 @@ class Arcsinh(Stretch):
     description = "asinh(βx)/asinh(β); colour preserving in luminance mode (Lupton 2004 / Siril)."
     params = (
         Param("beta", "Stretch β", 1.0, 1e6, None, auto=True, log=True, decimals=1),
-        _target(0.20),
+        _target(0.18),
+        *_bright(),
         _bp(2.8),
     )
     overrides = {"color": "luminance"}
-    sweep = (("target", (0.12, 0.18, 0.25)), ("bp_sigma", (1.5, 2.8, 5.0)))
+    sweep = (("target", (0.12, 0.18, 0.25)), ("hi", (0.0, 0.75, 0.9)))
 
     def curve(self, ns, p, r):
-        if p["beta"] is None:
-            med = ns.median
-            lb = cv.solve_increasing(lambda t: float(cv.asinh_stretch(med, 10 ** t)),
-                                     p["target"], -2.0, 7.0)
-            beta = 10 ** lb
-        else:
-            beta = p["beta"]
-        r["beta"] = beta
-        return lambda x: cv.asinh_stretch(x, beta)
+        def inv(u, lb):
+            b = 10 ** lb
+            return math.sinh(u * math.asinh(b)) / b
+        fixed = None if p["beta"] is None else math.log10(p["beta"])
+        lb, w = cv.two_point(lambda x, lb: cv.asinh_stretch(x, 10 ** lb), inv, ns.median,
+                             cv.bright_anchor(ns, p["hi_pct"]), p["target"], p["hi"],
+                             -2.0, 7.0, fixed)
+        beta = 10 ** lb
+        r.update(beta=beta, white_point=w)
+        return _finish_two_point(lambda x: cv.asinh_stretch(x, beta), w, p["hi"])
 
 
 class Arcsinh2Point(Stretch):
@@ -222,13 +242,13 @@ class Arcsinh2Point(Stretch):
                    "and a bright percentile hits another (idea: SmartStretch 'Two-Point').")
     params = (
         Param("beta", "Stretch β", 1.0, 1e6, None, auto=True, log=True, decimals=1),
-        Param("sky", "Sky target", 0.02, 0.4, 0.13),
+        Param("sky", "Sky target", 0.02, 0.4, 0.16),
         Param("hi", "Bright target", 0.2, 0.95, 0.59),
         Param("hi_pct", "Bright percentile", 90.0, 99.999, 99.0, decimals=3),
         _bp(2.8),
     )
     overrides = {"color": "luminance"}
-    sweep = (("sky", (0.08, 0.13, 0.18)), ("hi", (0.45, 0.59, 0.75)))
+    sweep = (("sky", (0.10, 0.16, 0.20)), ("hi", (0.45, 0.59, 0.75)))
 
     def curve(self, ns, p, r):
         ph = max(ns.pct(p["hi_pct"]), ns.median * 1.01, 1e-6)
@@ -289,27 +309,32 @@ class HyperMetric(Stretch):
                    "luminance, D solved for the target, highlights converge to white.")
     params = (
         Param("logd", "log₁₀ D", 0.0, 7.0, None, auto=True, decimals=3),
-        _target(0.20),
+        _target(0.18),
         Param("b", "Protect b", 0.0, 15.0, 6.0, decimals=2),
+        *_bright(),
         Param("anchor", "Anchor percentile", 0.0, 5.0, 0.5, decimals=2),
     )
     overrides = {"color": "luminance", "white": 3.5}
     sweep = (("target", (0.12, 0.18, 0.25)), ("b", (2.0, 6.0, 12.0)))
 
     def black_point(self, cs, p):
-        return max(cs.pct(p["anchor"]) - 0.00025, 0.0)
+        # margin in units of the sky noise: a fixed raw offset lands many sigma
+        # below the sky on clean (denoised) data and leaves the sky flat
+        return max(cs.pct(p["anchor"]) - cs.lower_madn, 0.0)
 
     def curve(self, ns, p, r):
         b = p["b"]
-        if p["logd"] is None:
-            med = ns.median
-            ld = cv.solve_increasing(lambda t: float(cv.hypermetric(med, 10 ** t, b)),
-                                     p["target"], 0.0, 7.0)
-        else:
-            ld = p["logd"]
-        r["logd"] = ld
+        a0 = math.asinh(b)
+
+        def inv(u, ld):
+            D = 10 ** ld
+            return (math.sinh(u * (math.asinh(D + b) - a0) + a0) - b) / D
+        ld, w = cv.two_point(lambda x, ld: cv.hypermetric(x, 10 ** ld, b), inv, ns.median,
+                             cv.bright_anchor(ns, p["hi_pct"]), p["target"], p["hi"],
+                             0.0, 7.0, p["logd"])
+        r.update(logd=ld, white_point=w)
         D = 10 ** ld
-        return lambda x: cv.hypermetric(x, D, b)
+        return _finish_two_point(lambda x: cv.hypermetric(x, D, b), w, p["hi"])
 
 
 class Log(Stretch):
@@ -317,20 +342,23 @@ class Log(Stretch):
     description = "ln(1+ax)/ln(1+a), a solved for the target background."
     params = (
         Param("a", "Strength a", 1.0, 1e8, None, auto=True, log=True, decimals=1),
-        _target(0.20),
+        _target(0.18),
+        *_bright(),
         _bp(2.8),
     )
-    sweep = (("target", (0.12, 0.18, 0.25)), ("bp_sigma", (1.5, 2.8, 5.0)))
+    sweep = (("target", (0.12, 0.18, 0.25)), ("hi", (0.0, 0.75, 0.9)))
 
     def curve(self, ns, p, r):
-        if p["a"] is None:
-            med = ns.median
-            a = 10 ** cv.solve_increasing(lambda t: float(cv.log_stretch(med, 10 ** t)),
-                                          p["target"], -2.0, 9.0)
-        else:
-            a = p["a"]
-        r["a"] = a
-        return lambda x: cv.log_stretch(x, a)
+        def inv(u, la):
+            a = 10 ** la
+            return math.expm1(u * math.log1p(a)) / a
+        fixed = None if p["a"] is None else math.log10(p["a"])
+        la, w = cv.two_point(lambda x, la: cv.log_stretch(x, 10 ** la), inv, ns.median,
+                             cv.bright_anchor(ns, p["hi_pct"]), p["target"], p["hi"],
+                             -2.0, 9.0, fixed)
+        a = 10 ** la
+        r.update(a=a, white_point=w)
+        return _finish_two_point(lambda x: cv.log_stretch(x, a), w, p["hi"])
 
 
 class RootRNC(Stretch):
@@ -340,16 +368,39 @@ class RootRNC(Stretch):
     params = (
         Param("root", "Root power", 1.0, 12.0, 5.0, decimals=2),
         Param("passes", "Passes", 1, 3, 1, kind="int"),
-        Param("sky", "Sky level out", 0.02, 0.4, 0.15),
+        Param("sky", "Sky level out", 0.02, 0.4, 0.16),
+        *_bright(),
         _bp(3.0),
     )
     overrides = {"color": "luminance"}
-    sweep = (("root", (3.0, 5.0, 8.0)), ("sky", (0.08, 0.15, 0.22)))
+    sweep = (("root", (3.0, 5.0, 8.0)), ("hi", (0.0, 0.75, 0.9)))
 
     def curve(self, ns, p, r):
         sky = ns.median
-        rp, n, so = p["root"], int(p["passes"]), p["sky"]
-        return lambda x: cv.rnc_root(x, sky, rp, n, so)
+        rp, n, so, hi = p["root"], int(p["passes"]), p["sky"], p["hi"]
+
+        def make(w):
+            # root passes re-zero the sky onto `so` when they can; a weak root
+            # cannot lift the sky that far, so a final MTF puts it on target
+            ys = float(cv.rnc_root(np.array([sky / w]), sky / w, rp, n, so)[0])
+            m = cv.mtf_midtone_for(ys, so) if ys < so - 1e-6 else None
+
+            def f(x):
+                y = cv.rnc_root(np.asarray(x, np.float64) / w, sky / w, rp, n, so)
+                if m is not None:
+                    y = cv.mtf(y, m)
+                return cv.shoulder(y) if hi > 0 else np.minimum(y, 1.0)
+            return f
+
+        w = 1.0
+        if hi > 0:
+            ph = cv.bright_anchor(ns, p["hi_pct"])
+            tmax = -math.log10(max(sky * 1.05, 1e-12))
+            t = cv.solve_increasing(lambda t: float(make(10 ** -t)(np.array([ph]))[0]),
+                                    hi, 0.0, tmax)
+            w = 10 ** -t
+        r["white_point"] = w
+        return make(w)
 
 
 class MaskedStretch(Stretch):
@@ -357,11 +408,11 @@ class MaskedStretch(Stretch):
     description = ("Many small MTF steps, each masked by the image itself: stars barely bloat, "
                    "faint signal is lifted (PixInsight MaskedStretch idea).")
     params = (
-        _target(0.15),
+        _target(0.18),
         Param("iterations", "Iterations", 5, 300, 100, kind="int"),
         _bp(2.8),
     )
-    sweep = (("target", (0.10, 0.15, 0.20)), ("iterations", (30, 100, 250)))
+    sweep = (("target", (0.12, 0.18, 0.24)), ("iterations", (30, 100, 250)))
 
     def curve(self, ns, p, r):
         n = int(p["iterations"])
@@ -377,10 +428,10 @@ class CLHE(Stretch):
     params = (
         _target(0.18),
         Param("clip", "Clip limit", 1.0, 20.0, 3.0, decimals=2),
-        Param("amount", "Amount", 0.0, 1.0, 0.6),
+        Param("amount", "Amount", 0.0, 1.0, 0.45),
         _bp(2.8),
     )
-    sweep = (("clip", (1.5, 3.0, 6.0)), ("amount", (0.35, 0.6, 1.0)))
+    sweep = (("clip", (1.5, 3.0, 6.0)), ("amount", (0.25, 0.45, 0.8)))
 
     def curve(self, ns, p, r):
         m = cv.mtf_midtone_for(ns.median, p["target"])
@@ -405,20 +456,23 @@ class HistogramTarget(Stretch):
                    "plus an exponential bright tail.")
     params = (
         _target(0.15),
-        Param("width", "Sky width s (noise)", 0.003, 0.1, 0.02, log=True, decimals=4),
+        Param("width", "Sky width s (noise)", 0.003, 0.1, 0.03, log=True, decimals=4),
         Param("tail", "Tail scale λ", 0.02, 1.0, 0.25, decimals=3),
         Param("bgfrac", "Sky fraction", 0.2, 0.995, None, auto=True, decimals=3),
         _bp(3.0),
     )
     overrides = {"color": "luminance"}
-    sweep = (("width", (0.01, 0.02, 0.04)), ("tail", (0.12, 0.25, 0.5)))
+    sweep = (("width", (0.015, 0.03, 0.05)), ("tail", (0.12, 0.25, 0.5)))
 
     def curve(self, ns, p, r):
         s = ns.sorted()
         n = len(s)
         if p["bgfrac"] is None:
-            lo = np.searchsorted(s, ns.median - 3 * ns.madn)
-            hi = np.searchsorted(s, ns.median + 3 * ns.madn)
+            # sky = pixels within the sky noise (lower-half MAD: nebulosity and
+            # dust inflate the full MAD and would otherwise be counted as sky)
+            sg = ns.lower_madn
+            lo = np.searchsorted(s, ns.median - 2 * sg)
+            hi = np.searchsorted(s, ns.median + 2 * sg)
             w = float(np.clip((hi - lo) / n, 0.2, 0.995))
         else:
             w = p["bgfrac"]
@@ -444,8 +498,8 @@ REGISTRY: dict[str, Stretch] = {s.key: s for s in (
 )}
 
 DEFAULT_GALLERY: list[tuple[str, dict, str | None]] = [
-    ("stf", {}, "STF linked"),
-    ("stf", {"color": "unlinked"}, "STF unlinked"),
+    ("stf", {"target": 0.18}, "STF linked"),
+    ("ghs", {"saturation": 1.3}, "GHS vivid"),
     ("stat", {}, None),
     ("ghs", {}, None),
     ("hms", {}, None),
