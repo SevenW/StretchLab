@@ -2,14 +2,17 @@
 # Copyright (C) 2026 StretchLab contributors
 """Optional GPU backend (PyTorch: CUDA / Apple MPS) for full-resolution output.
 
-Previews never need the GPU: they only stretch screen-sized crops, which the
-CPU kernels do in milliseconds.  Full-resolution export (e.g. 60 MP) is where
-a GPU helps, so only that path is routed here.  It applies the same lookup
-tables as the CPU engine, in row chunks to bound device memory.
+Previews never use it: they only stretch screen-sized crops, which the CPU
+kernels do in milliseconds.  Even for full-resolution export the work is just
+table lookups, so the numba CPU kernels usually win.  Measured 60 MP export on
+an Apple M1 Pro: numba 0.06-0.24 s, MPS 0.4-1.2 s (host<->device copies
+dominate).  The GPU is therefore opt-in whenever numba is available.
 
-Environment overrides:
-  STRETCHLAB_GPU=off    never use torch
-  STRETCHLAB_GPU=cpu    use torch on the CPU (testing)
+Environment (STRETCHLAB_GPU):
+  auto (default)  GPU only if numba is missing and a CUDA/MPS device exists
+  on              use CUDA / MPS for export when available
+  off             never use torch
+  cpu             torch on the CPU (testing)
 """
 from __future__ import annotations
 
@@ -33,13 +36,20 @@ def _gpu_candidate() -> bool:
     return any(ctypes.util.find_library(n) for n in ("nvcuda", "cuda", "libcuda.so.1"))
 
 
+def _mode() -> str:
+    mode = os.environ.get("STRETCHLAB_GPU", "auto").lower()
+    if mode == "auto":                       # numba beats the GPU for LUT work
+        mode = "off" if engine.HAVE_NUMBA else "on"
+    return mode
+
+
 def _device():
     global _DEVICE
     if _DEVICE != "unset":
         return _DEVICE
     _DEVICE = None
-    mode = os.environ.get("STRETCHLAB_GPU", "auto").lower()
-    if mode == "off" or (mode == "auto" and not _gpu_candidate()):
+    mode = _mode()
+    if mode == "off" or (mode in ("auto", "on") and not _gpu_candidate()):
         return None
     try:
         import torch
@@ -59,8 +69,8 @@ def backend_name() -> str:
     cpu = "numba (CPU threads)" if engine.HAVE_NUMBA else "numpy (CPU threads)"
     if _DEVICE == "unset":
         import importlib.util
-        mode = os.environ.get("STRETCHLAB_GPU", "auto").lower()
-        if (mode == "cpu" or (mode == "auto" and _gpu_candidate())) and \
+        mode = _mode()
+        if (mode == "cpu" or (mode == "on" and _gpu_candidate())) and \
                 importlib.util.find_spec("torch") is not None:
             return f"{cpu}; torch GPU probed on first export"
         return cpu
@@ -97,9 +107,11 @@ def _apply_torch(data: np.ndarray, prep: engine.Prepared, dev) -> np.ndarray:
         return (x.clamp(0, 1) * n + 0.5).long().clamp_(0, n)
 
     def lerp(t, x, n):
-        qq = (x.double() * n).clamp(0, n)
+        # float32 only: Apple MPS has no float64 (and it is slow on consumer CUDA
+        # cards). float32 keeps ~0.06 of a table step even for 2^20-entry tables.
+        qq = (x * n).clamp(0, n)
         i = qq.long().clamp_(max=n - 1)
-        fr = (qq - i).float()
+        fr = qq - i
         return t[i] + fr * (t[i + 1] - t[i])
 
     with torch.no_grad():
@@ -108,9 +120,8 @@ def _apply_torch(data: np.ndarray, prep: engine.Prepared, dev) -> np.ndarray:
             x = torch.from_numpy(np.ascontiguousarray(data[:, a:b])).to(dev)
             if prep.mode == "lum":
                 xb = ((x - bp) * inv).clamp_(min=0)
-                L = (xb.double() * w.double()).sum(0)
+                L = (xb * w).sum(0)
                 Ly = lerp(tables[0], L, n1)
-                L = L.float()
                 g = torch.where(L > 1e-9, Ly / L.clamp(min=1e-9), torch.zeros_like(L))
                 y = torch.where(L > 1e-9, xb * g, Ly.expand_as(xb))
                 if prep.white > 0:

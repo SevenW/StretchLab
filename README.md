@@ -19,7 +19,7 @@ Each platform has its own launcher and its own virtual environment inside the pr
 | macOS | `./run_stretchlab.sh` (or `bash run_stretchlab.sh`) | `.venv-macos/` |
 | Linux | `./run_stretchlab.sh` | `.venv-linux/` |
 
-On first run a launcher creates its environment and installs `requirements.txt`. It reinstalls when `requirements.txt` changes. On Apple Silicon the macOS launcher also installs `torch`, so full-resolution export uses the Metal GPU (MPS).
+On first run a launcher creates its environment and installs `requirements.txt`. It reinstalls when `requirements.txt` changes. The macOS launcher also finds Homebrew and python.org Pythons when they aren't on `PATH`, for example when started over ssh or from an IDE. Apple's own `/usr/bin/python3` (3.9) is too old.
 
 ```
 run_stretchlab.bat path\to\stack.fit          # Windows
@@ -30,7 +30,7 @@ run_stretchlab.bat --demo                      # synthetic linear test image
 - Needs Python 3.10 or newer. On macOS: `brew install python@3.12`.
 - Set `STRETCHLAB_VENV` to put the environment somewhere else, for example on a local disk if the project lives on a slow network share. Imports and the first install are much slower from a network drive.
 - The numba kernel cache is kept inside each environment, because compiled code is specific to the machine.
-- Optional extras: `pip install xisf` (XISF input) and, on Windows/Linux, `pip install torch` (CUDA export).
+- Optional extras: `pip install xisf` (XISF input) and `pip install torch` (GPU export, opt-in, see below).
 
 ## Using it
 
@@ -83,16 +83,16 @@ Every stretch is a 1-D curve, plus a black point and optional luminance colour h
 - **Interaction never waits.** While a new frame is computing, the previous frame is drawn transformed to the current pan or zoom. Every producer uses *latest-wins coalescing*, so a slider drag never builds up a queue of stale work.
 - **Statistics come from a strided sample.** Medians, MAD and percentiles use about 1 M full-resolution pixels, so the noise-based black points behave like Siril's.
 - **The FITS reader is custom.** It does one read plus a byte-swap, flip and convert step in parallel row bands.
-- **The GPU is used for full-resolution export only** (PyTorch, CUDA/MPS, used when available), since previews are already only milliseconds of CPU work.
+- **No GPU needed.** Previews are only milliseconds of CPU work, and even full-resolution export is table lookups, where the numba kernels beat the GPU. On an M1 Pro a 60 MP export takes 0.06–0.24 s with numba against 0.4–1.2 s with MPS, because copying data to and from the GPU dominates. An optional PyTorch backend (CUDA/MPS) is used for export only when you set `STRETCHLAB_GPU=on`, or automatically when numba isn't installed.
 
-Measured on a 4-core / 8-thread Intel laptop CPU with no GPU (local SSD):
+Measured with images on local SSD:
 
-| | 6 MP demo | 60 MP (9000×6000×3) |
-|---|---|---|
-| FITS load (16-bit or float) | 0.2 s | 2.0 s |
-| first tiles visible / full 12-tile gallery | ~1.5 s | 2.9 s / 3.1 s |
-| slider change → prepare / render 1:1 focus view | 15 ms / 25 ms | 12 ms / 40 ms |
-| full-resolution export: stretch + write TIFF | 0.1 s + 0.3 s | 1.6 s + 2.7 s |
+| | Windows laptop, Intel 4c/8t, 6 MP | same, 60 MP | MacBook M1 Pro, 6 MP | same, 60 MP |
+|---|---|---|---|---|
+| FITS load | 0.2 s | 2.0 s | 0.05 s | 0.3 s |
+| full 12-tile gallery ready | ~1.5 s | 3.1 s | 0.45 s | – |
+| slider change → prepare / render 1:1 focus view | 15 ms / 25 ms | 12 ms / 40 ms | 3 ms / 5 ms | – |
+| full-resolution export (stretch only) | 0.1 s | 1.6 s | 0.02 s | 0.06–0.24 s |
 
 ## Siril
 
@@ -130,7 +130,7 @@ tests/test_core.py    python -m unittest discover -s tests -v
 
 - The score is a transparent heuristic: sky level, noise budget, crushed and blown pixels, colour cast, entropy. It is not an aesthetic judgment. The plan is to learn the user's preference from their picks.
 - No local operations yet: no CLAHE with tiles, no star-separated stretch through StarNet, no masks.
-- The Siril bridge and the CUDA/MPS paths are untested on real hardware. The torch code path *is* unit-tested against the CPU result using torch on the CPU.
+- The Siril bridge is untested with a live Siril. The MPS path is tested on an M1 Pro and matches the CPU to 1e-4. CUDA is untested on real hardware, but the torch code path is unit-tested against the CPU result.
 - The demo image is synthetic and very Hα-dominant, so luminance-mode stretches look deep red on it.
 
 ## License

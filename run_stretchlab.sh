@@ -17,13 +17,18 @@ VENV="${STRETCHLAB_VENV:-$HERE/.venv-$PLATFORM}"
 PY="$VENV/bin/python"
 
 if [ ! -x "$PY" ]; then
-  # pick the newest Python >= 3.10 (Homebrew, python.org or system)
+  # pick the newest Python >= 3.10. Also look in the Homebrew and python.org
+  # locations: they are missing from PATH when started via ssh, Finder or an IDE,
+  # and Apple's /usr/bin/python3 (3.9) is too old.
   BASE=""
   for c in python3.13 python3.12 python3.11 python3.10 python3; do
-    if command -v "$c" >/dev/null 2>&1 &&
-       "$c" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
-      BASE="$c"; break
-    fi
+    for p in "$(command -v "$c" 2>/dev/null || true)" "/opt/homebrew/bin/$c" "/usr/local/bin/$c" \
+             "/Library/Frameworks/Python.framework/Versions/Current/bin/$c"; do
+      if [ -n "$p" ] && [ -x "$p" ] &&
+         "$p" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+        BASE="$p"; break 2
+      fi
+    done
   done
   if [ -z "$BASE" ]; then
     echo "[StretchLab] Python 3.10+ not found. Install it, e.g.: brew install python@3.12" >&2
@@ -37,11 +42,6 @@ if ! cmp -s "$HERE/requirements.txt" "$VENV/requirements.installed" 2>/dev/null;
   echo "[StretchLab] Installing requirements ..."
   "$PY" -m pip install --upgrade pip
   "$PY" -m pip install -r "$HERE/requirements.txt"
-  # Apple Silicon: torch brings the Metal (MPS) GPU for full-resolution export
-  if [ "$PLATFORM" = macos ] && [ "$(uname -m)" = arm64 ]; then
-    echo "[StretchLab] Installing torch for the Apple GPU (MPS) ..."
-    "$PY" -m pip install torch || echo "[StretchLab] torch install failed - continuing on CPU" >&2
-  fi
   cp "$HERE/requirements.txt" "$VENV/requirements.installed"
 fi
 
