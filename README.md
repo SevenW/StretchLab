@@ -55,11 +55,27 @@ Colour handling applies to every stretch (*Colour* group):
 
 The *Finish* group adds saturation, contrast and output black level.
 
+## Inputs: linear, starless, stars
+
+StretchLab takes up to three inputs, each optional. It adapts to whatever you give it:
+
+| You give | What happens |
+|---|---|
+| **linear** | Classic stretch. A `starless_<name>` / `stars_<name>` file next to it is picked up automatically. |
+| **starless** | The starless image is stretched on its own statistics. There are no stars to put back, so the star controls stay hidden. |
+| **linear + starless** | Star-separated stretch (below). |
+| **linear + stars** | The starless layer is derived as `linear − stars`, then as above. |
+| **starless + stars** | The linear image is derived as `starless + stars` (light adds in linear data), then as above. |
+| **all three** | Star-separated from linear and starless. The stars layer is cross-checked against `linear − starless`, with a warning if they disagree by more than 25 %. |
+| **stars only** | Refused: one stars layer has nothing to stretch against. |
+
+Give them with **File → Open inputs…** (`Ctrl+Shift+I`), with `run_stretchlab.bat image.fit --starless starless_image.fit --stars stars_image.fit` (`--starless` or `--stars` without an image works as above), by dropping one or several files on the window (roles follow the names: `…starless…`, `…stars…`, otherwise linear), or with Stars → *Load starless layer…* / *Load stars layer…* on an open image. All layers must come from the same image, uncropped and unrotated. The title bar shows which inputs are in use and which were derived.
+
 ## Star-separated stretching
 
 A curve steep enough to lift faint dust also lifts the wings of every star, so stars bloat, and in a star field the bright percentile that sets the white point lands on star cores. With a **linear starless layer** of the same image, StretchLab can stretch the starless image with any of its stretches, solved on the *starless* statistics, and put the stars back with their own curve (unscreen + screen, or subtract + add). The recombination is exact: with the same curve on both layers the result equals the classic stretch. On the M45 test crop, a gentle asinh star curve kept the nebula unchanged and cut the frame area covered by star light from 5.4–7.5 % to about 3 %.
 
-- Save the starless layer as `starless_<name>.fit` next to `<name>.fit` and it is loaded automatically. Or use Stars → *Load starless layer…* (`Ctrl+Shift+O`), or `--starless path`.
+- Save the starless layer as `starless_<name>.fit` (and optionally the stars as `stars_<name>.fit`) next to `<name>.fit` and they are loaded automatically. Or use Stars → *Load starless layer…* (`Ctrl+Shift+O`), or `--starless path`.
 - Nothing changes until you ask. `X` switches every tile between classic and star-separated, holding `B` flips the selected tile in place, `P` shows full · star-separated · starless · stars side by side, and `Shift+S` sweeps the star settings.
 - `run_stretchlab.sh compare <name>.fit` writes an A/B contact sheet, 100 % crops, a metrics table and an HTML viewer for all stretches and all starless layers.
 - `run_stretchlab.sh starnet <name>.fit` makes the linear starless layer with the StarNet CLI (2.0 or 2.5), like Siril's `starnet -stretch`.

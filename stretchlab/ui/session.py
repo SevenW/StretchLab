@@ -96,6 +96,10 @@ class Session(QObject):
         self.reference_active = False
         self.starless: AstroImage | None = None     # aligned linear starless layer
         self.starless_path: str | None = None
+        # the three optional inputs: role -> {"name", "path", "derived"}.  "linear" and
+        # "starless" are also derived from the other two when only one of them is given
+        # together with the stars layer; "stars" is never derived.
+        self.inputs: dict[str, dict] = {}
         self.samples = None                         # aligned (full, starless) metric samples
         self.flip_active = False                    # hold B: full <-> star-separated
         self.flip: tuple | None = None              # (uid, prepared, plan, label)
@@ -143,15 +147,123 @@ class Session(QObject):
         self.message.emit(f"Error: {e}")
 
     # ----------------------------------------------------------------- image
-    def open_file(self, path: str, starless: str | None = None):
+    @property
+    def image_is_starless(self) -> bool:
+        """Only a starless image is open (no linear image, given or derived)."""
+        return self.image is not None and "linear" not in self.inputs
+
+    @property
+    def input_kind(self) -> str:
+        """The inputs that were *given* (not derived), e.g. ``linear+starless``."""
+        return "+".join(r for r in starsep.ROLES
+                        if r in self.inputs and not self.inputs[r]["derived"])
+
+    def input_note(self) -> str:
+        """One line on how the open image was put together, for the title/status bar."""
+        if self.image_is_starless:
+            return "starless image only - no stars to put back"
+        parts = []
+        for r in starsep.ROLES:
+            i = self.inputs.get(r)
+            if i and (i["derived"] or r != "linear"):
+                parts.append(f"{r} {i['name']}" + (" (derived)" if i["derived"] else ""))
+        return " · ".join(parts)
+
+    def _set_input(self, role: str, name: str | None, path: str | None = None,
+                   derived: bool = False):
+        if name is None:
+            self.inputs.pop(role, None)
+        else:
+            self.inputs[role] = dict(name=name, path=path, derived=derived)
+
+    def open_inputs(self, linear: str | None = None, starless: str | None = None,
+                    stars: str | None = None):
+        """Open any combination of the three inputs.
+
+        * linear only: classic stretch (a starless / stars file next to it is picked up);
+        * starless only: the starless image is stretched on its own;
+        * linear + starless: star-separated stretch;
+        * linear + stars: starless = linear - stars;
+        * starless + stars: linear = starless + stars;
+        * all three: star-separated; the stars layer is cross-checked.
+        Stars alone cannot be stretched meaningfully and are refused."""
+        linear, starless, stars = linear or None, starless or None, stars or None
+        have = {r for r, p in zip(starsep.ROLES, (linear, starless, stars)) if p}
+        try:
+            starsep.input_kind(have)
+        except ValueError as e:
+            self.message.emit(f"Error: {e}")
+            return
+        if have == {"linear"}:
+            return self.open_file(linear)
+        t0 = time.perf_counter()
+        self.message.emit("Loading " + ", ".join(f"{r} {os.path.basename(p)}" for r, p in
+                                                  zip(starsep.ROLES, (linear, starless, stars)) if p)
+                          + " …")
+
+        def say(t):
+            self.bus.call.emit((self.message.emit, t))
+
+        def load():
+            def ld(p):
+                return fileio.load(p, progress=say) if p else None
+            f, sl, st = ld(linear), ld(starless), ld(stars)
+            ref, ref_name = (f, "linear image") if f is not None else (sl, "starless image")
+            if f is not None and sl is not None:
+                starsep.check_aligned(f.data, sl.data, "starless image", "linear image")
+            if st is not None:
+                starsep.check_aligned(ref.data, st.data, "stars layer", ref_name)
+            bn = lambda p: os.path.basename(p)                       # noqa: E731
+            stem = lambda p: os.path.splitext(bn(p))[0]              # noqa: E731
+            inputs = {}
+            note = None
+            if f is not None:
+                img = AstroImage(f.data, f.meta, bn(linear))
+                inputs["linear"] = dict(name=bn(linear), path=linear, derived=False)
+            elif sl is not None and st is not None:                  # linear = starless + stars
+                name = f"{stem(starless)}+{stem(stars)}"
+                meta = dict(sl.meta)
+                img = AstroImage(starsep.derive_linear(sl.data, st.data), meta, name)
+                inputs["linear"] = dict(name=name, path=None, derived=True)
+            else:                                                    # starless only
+                img = AstroImage(sl.data, sl.meta, bn(starless))
+            layer = None
+            if sl is not None and f is not None:
+                layer = AstroImage(sl.data, sl.meta, bn(starless))
+            elif st is not None and f is not None:                   # starless = linear - stars
+                layer = AstroImage(starsep.derive_starless(f.data, st.data), {},
+                                   f"{stem(linear)}-{stem(stars)}")
+            elif sl is not None and st is not None:
+                layer = AstroImage(sl.data, sl.meta, bn(starless))
+            if sl is not None:
+                inputs["starless"] = dict(name=bn(starless), path=starless, derived=False)
+            elif layer is not None:
+                inputs["starless"] = dict(name=layer.name, path=None, derived=True)
+            if st is not None:
+                inputs["stars"] = dict(name=bn(stars), path=stars, derived=False)
+                if f is not None and sl is not None:
+                    r = starsep.stars_residual(f.data, sl.data, st.data)
+                    if r > 0.25:
+                        note = (f"the stars layer differs from linear − starless by {r:.0%}; "
+                                f"stars are taken from linear − starless")
+            if not img.meta.get("path"):
+                img.meta["path"] = next(p for p in (linear, starless, stars) if p)
+            samples = starsep.aligned_samples(img.data, layer.data) if layer is not None else None
+            return img, t0, dict(starless=layer, samples=samples, inputs=inputs, note=note)
+        self.submit(load, on_done=self._loaded, track=True)
+
+    def open_file(self, path: str, starless: str | None = None, stars: str | None = None):
         """Open a linear image.  Its starless layer is ``starless`` or, if not
-        given, the newest ``*starless*`` file with the same name in its folder."""
+        given, the newest ``*starless*`` file with the same name in its folder
+        (likewise ``stars``).  With ``starless`` or ``stars`` given, all inputs
+        are loaded together (see :meth:`open_inputs`)."""
+        if starless or stars:
+            return self.open_inputs(path, starless, stars)
         t0 = time.perf_counter()
         self.message.emit(f"Loading {os.path.basename(path)} …")
 
         def load():
             img = fileio.load(path, progress=lambda s: self.bus.call.emit((self.message.emit, s)))
-            img.meta["starless_request"] = starless
             return AstroImage(img.data, img.meta, os.path.basename(path)), t0
         self.submit(load, on_done=self._loaded, track=True)
 
@@ -175,10 +287,19 @@ class Session(QObject):
         self._loaded((AstroImage(data, meta, name), time.perf_counter()))
 
     def _loaded(self, res):
-        img, t0 = res
+        img, t0 = res[:2]
+        bundle = res[2] if len(res) > 2 else None       # layers loaded together with the image
         self.image = img
         self.starless = self.samples = self.flip = None
         self.starless_path = None
+        self.inputs = {}
+        if bundle is None:
+            self._set_input("linear", img.name, img.meta.get("path"))
+        else:
+            self.inputs = bundle["inputs"]
+            self.starless, self.samples = bundle["starless"], bundle["samples"]
+            sl = self.starless
+            self.starless_path = self.inputs.get("starless", {}).get("path") if sl is not None else None
         self.layersChanged.emit()
         self.reference = engine.prepare(img.stats, "stf", {})
         if not self.variants:
@@ -196,13 +317,20 @@ class Session(QObject):
             im.build_pyramid()
             return im, time.perf_counter() - t
         self.submit(pyr, on_done=self._pyramid_done, track=True)
-        path, want = img.meta.get("path"), img.meta.pop("starless_request", None)
-        if want:
-            self.open_starless(want)
-        elif path:
-            found = starsep.find_starless(path)
+        if bundle is not None:
+            if sl is not None:
+                self._starless_pyramid(sl)
+            self.message.emit(f"{img.name}: {self.input_kind.replace('+', ' + ')}"
+                              + (f" - {bundle['note']}" if bundle["note"] else "")
+                              + (" - " + self.input_note() if self.input_note() else ""))
+            return
+        path = img.meta.get("path")
+        if path:
+            found, stars = starsep.find_starless(path), starsep.find_stars(path)
             if found:
                 self.open_starless(found[0], auto=True, others=len(found) - 1)
+            if stars:
+                self.open_stars(stars[0], auto=True)
 
     def _pyramid_done(self, res):
         img, dt = res
@@ -437,12 +565,16 @@ class Session(QObject):
         if self.image is None:
             self.message.emit("Open the original (linear) image first, then its starless layer")
             return
+        if self.image_is_starless:
+            self.message.emit("Only a starless image is open: its linear image is needed for "
+                              "star-separated stretching (File → Open inputs…)")
+            return
         img = self.image
         self.message.emit(f"Loading starless layer {os.path.basename(path)} …")
 
         def load():
             d = fileio.load(path)
-            starsep.check_aligned(img.data, d.data)
+            starsep.check_aligned(img.data, d.data, "starless layer", "linear image")
             return AstroImage(d.data, d.meta, os.path.basename(path)), img, path, auto, others
 
         def failed(e):
@@ -450,19 +582,23 @@ class Session(QObject):
         self.submit(load, on_done=self._starless_loaded, on_error=failed, track=True)
 
     def _starless_loaded(self, res):
-        sl, img, path, auto, others = res
+        sl, img, path, auto, others = res[:5]
+        derived = len(res) > 5 and res[5]
         if img is not self.image:
             return
         self.starless, self.starless_path, self.flip = sl, path, None
+        self._set_input("starless", sl.name, path, derived)
         self.samples = starsep.aligned_samples(img.data, sl.data)
         for v in self.variants:
             self.prepare(v)
         self.layersChanged.emit()
         extra = f" ({others} other candidate{'s' * (others > 1)} in the folder)" if others else ""
-        how = "found next to the image" if auto else "loaded"
+        how = "derived" if derived else "found next to the image" if auto else "loaded"
         self.message.emit(f"Starless layer {sl.name} {how}{extra} - X: star-separated on/off · "
                           f"P: A/B layers · hold B: flip full ↔ star-separated")
+        self._starless_pyramid(sl)
 
+    def _starless_pyramid(self, sl: AstroImage):
         def pyr(s=sl):
             s.build_pyramid()
             starsep.warmup()
@@ -470,11 +606,61 @@ class Session(QObject):
         self.submit(pyr, on_done=lambda s: s is self.starless and self.layersChanged.emit(),
                     track=True)
 
+    def open_stars(self, path: str, auto: bool = False):
+        """Add the stars-only layer of the open image.  Without a starless layer the
+        starless layer is derived as linear - stars; with one, the stars layer is only
+        cross-checked (stars are always taken from linear - starless)."""
+        if self.image is None or self.image_is_starless:
+            self.message.emit("Open the linear image first, then its stars layer - or use "
+                              "File → Open inputs… to give the starless and stars layers together"
+                              if self.image is None else
+                              "Only a starless image is open: stars would need the linear image "
+                              "(File → Open inputs…)")
+            return
+        img = self.image
+        self.message.emit(f"Loading stars layer {os.path.basename(path)} …")
+
+        def load():
+            d = fileio.load(path)
+            starsep.check_aligned(img.data, d.data, "stars layer", "linear image")
+            sl = self.starless
+            derived = None
+            if sl is None:
+                derived = AstroImage(starsep.derive_starless(img.data, d.data), {},
+                                     f"{os.path.splitext(img.name)[0]}-"
+                                     f"{os.path.splitext(os.path.basename(path))[0]}")
+                resid = None
+            else:
+                resid = starsep.stars_residual(img.data, sl.data, d.data)
+            return img, os.path.basename(path), path, derived, resid, auto
+
+        def failed(e):
+            self.message.emit(f"Ignored {os.path.basename(path)}: {e}" if auto else f"Error: {e}")
+        self.submit(load, on_done=self._stars_loaded, on_error=failed, track=True)
+
+    def _stars_loaded(self, res):
+        img, name, path, derived, resid, auto = res
+        if img is not self.image:
+            return
+        self._set_input("stars", name, path)
+        if derived is not None and self.starless is None:      # linear + stars
+            self._starless_loaded((derived, img, None, False, 0, True))
+            self.message.emit(f"Stars layer {name}: starless layer derived as linear − stars")
+        elif resid is not None and resid > 0.25:
+            self.message.emit(f"Stars layer {name} differs from linear − starless by {resid:.0%}; "
+                              f"stars are taken from linear − starless")
+        elif resid is not None:
+            self.message.emit(f"Stars layer {name} loaded - consistent with linear − starless")
+        else:
+            self.message.emit(f"Stars layer {name} loaded")
+        self.layersChanged.emit()
+
     def clear_starless(self):
         if self.starless is None:
             return
         self.starless = self.samples = self.flip = None
         self.starless_path = None
+        self._set_input("starless", None)
         for v in self.variants:
             v.plan = None
             self.prepare(v)
@@ -556,6 +742,9 @@ class Session(QObject):
         lines = [f"StretchLab {v.name} [{v.key}]", p]
         if sep:
             lines.append(f"starless layer: {self.starless.name}")
+        note = self.input_note()
+        if note:
+            lines.append(f"inputs: {note}")
         return lines
 
     def export(self, uid: int, path: str):
@@ -592,11 +781,15 @@ class Session(QObject):
         starless layer of the open image."""
         if self.siril is None or self.image is None:
             return
+        if self.image_is_starless:
+            self.message.emit("Only a starless image is open - open its linear image too "
+                              "(File → Open inputs…)")
+            return
         self.message.emit("Fetching starless layer from Siril …")
 
         def work():
             data, meta = self.siril.get_image()
-            starsep.check_aligned(self.image.data, data)
+            starsep.check_aligned(self.image.data, data, "starless layer", "linear image")
             return AstroImage(data, meta, "Siril starless"), self.image, None, False, 0
         self.submit(work, on_done=self._starless_loaded, track=True)
 

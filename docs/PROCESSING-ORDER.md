@@ -50,4 +50,4 @@ A single global stretch of the combined image forces one compromise on both laye
 
 ## What to feed StretchLab
 
-Linear data that has been through steps 3 to 6. For star-separated stretching, also supply the starless layer from step 7. The stars layer is the difference between the full image and the starless layer.
+Linear data that has been through steps 3 to 6. For star-separated stretching, also supply the starless layer from step 7. The stars layer is the difference between the full image and the starless layer, so StretchLab can also take the stars layer instead of the starless one (or instead of the linear image) and derive the missing layer. A starless image alone is stretched as it is.

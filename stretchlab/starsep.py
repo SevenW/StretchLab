@@ -342,17 +342,20 @@ def evaluate(samples, prep: engine.Prepared | None, plan: Plan | None) -> dict:
 
 IMAGE_EXTS = (".fit", ".fits", ".fts", ".fz", ".xisf", ".tif", ".tiff")
 
+# The three optional inputs.  Any combination except "stars alone" is meaningful:
+#   linear                    classic stretch
+#   starless                  the starless image is stretched on its own
+#   linear + starless         star-separated stretch
+#   linear + stars            starless = linear - stars (derived)
+#   starless + stars          linear   = starless + stars (derived)
+#   linear + starless + stars star-separated; the stars layer is only cross-checked
+ROLES = ("linear", "starless", "stars")
 
-def find_starless(path: str) -> list[str]:
-    """Starless candidates for ``path`` in the same folder, newest first.
 
-    Matches the names the Siril scripts write - ``starless_<name>.fit``
-    (StarNet.py), ``starless_sxt_<name>.fit`` (suggested ``save`` after
-    StarXTerminator.py), ``<name>_starless.fit`` (SyQon and others) - and any
-    other file whose name contains both the image name and "starless"."""
+def _candidates(path: str, must: str, forbid: str | None = None) -> list[str]:
     folder, fn = os.path.split(os.path.abspath(path))
     base = os.path.splitext(fn)[0].lower()
-    if not base or "starless" in base:
+    if not base or "starless" in base or base.startswith("stars_") or base.endswith("_stars"):
         return []
     try:
         names = os.listdir(folder)
@@ -362,7 +365,7 @@ def find_starless(path: str) -> list[str]:
     for f in names:
         b, e = os.path.splitext(f)
         bl = b.lower()
-        if e.lower() in IMAGE_EXTS and "starless" in bl and base in bl:
+        if e.lower() in IMAGE_EXTS and must in bl and base in bl and not (forbid and forbid in bl):
             out.append(os.path.join(folder, f))
 
     def mtime(p):
@@ -373,9 +376,75 @@ def find_starless(path: str) -> list[str]:
     return sorted(out, key=mtime, reverse=True)
 
 
-def check_aligned(full: np.ndarray, sl: np.ndarray) -> None:
+def find_starless(path: str) -> list[str]:
+    """Starless candidates for ``path`` in the same folder, newest first.
+
+    Matches the names the Siril scripts write - ``starless_<name>.fit``
+    (StarNet.py), ``starless_sxt_<name>.fit`` (suggested ``save`` after
+    StarXTerminator.py), ``<name>_starless.fit`` (SyQon and others) - and any
+    other file whose name contains both the image name and "starless"."""
+    return _candidates(path, "starless")
+
+
+def find_stars(path: str) -> list[str]:
+    """Stars-only candidates for ``path`` in the same folder, newest first:
+    ``stars_<name>.fit`` (``run_stretchlab.sh starnet --stars``), ``<name>_stars.fit``
+    and any other file whose name contains the image name and "stars" but not "starless"."""
+    return _candidates(path, "stars", forbid="starless")
+
+
+def guess_role(path: str) -> str:
+    """Role a file most likely has, from its name: ``starless`` / ``stars`` / ``linear``."""
+    name = os.path.splitext(os.path.basename(path))[0].lower()
+    if "starless" in name:
+        return "starless"
+    return "stars" if "stars" in name else "linear"
+
+
+def check_aligned(full: np.ndarray, sl: np.ndarray, what: str = "starless layer",
+                  ref: str = "image") -> None:
     if full.shape != sl.shape:
         C, H, W = full.shape
         c, h, w = sl.shape
-        raise ValueError(f"starless layer is {w}×{h}×{c}, image is {W}×{H}×{C} - "
-                         f"it must be made from this image without cropping or rotating")
+        raise ValueError(f"{what} is {w}×{h}×{c}, {ref} is {W}×{H}×{C} - "
+                         f"they must come from the same image without cropping or rotating")
+
+
+# --------------------------------------------------------------------------
+# combining the three inputs
+# --------------------------------------------------------------------------
+
+
+def input_kind(have: set[str]) -> str:
+    """Name of an input combination, e.g. ``linear+starless``; raises for the
+    one combination that cannot be stretched (stars alone) or for no input."""
+    kind = "+".join(r for r in ROLES if r in have)
+    if not kind:
+        raise ValueError("no input: give a linear image, a starless image, or both")
+    if kind == "stars":
+        raise ValueError("a stars layer alone cannot be stretched meaningfully - add the "
+                         "linear image or the starless image it belongs to")
+    return kind
+
+
+def derive_linear(starless: np.ndarray, stars: np.ndarray) -> np.ndarray:
+    """Linear image of a starless + stars pair: light adds in linear data."""
+    out = np.add(starless, stars, dtype=np.float32)
+    np.clip(out, 0.0, 1.0, out=out)
+    return out
+
+
+def derive_starless(full: np.ndarray, stars: np.ndarray) -> np.ndarray:
+    """Starless layer of a linear image and its stars layer: linear - stars."""
+    out = np.subtract(full, stars, dtype=np.float32)
+    np.maximum(out, 0.0, out=out)
+    return out
+
+
+def stars_residual(full: np.ndarray, sl: np.ndarray, stars: np.ndarray, target: int = 250_000) -> float:
+    """How far a supplied stars layer is from ``full - starless``: mean |residual|
+    relative to the mean star light (strided sample).  ~0 means they agree."""
+    f, s = aligned_samples(full, sl, target)
+    _, t = aligned_samples(full, stars, target)
+    star_light = float(np.mean(np.abs(f - s))) or 1e-9
+    return float(np.mean(np.abs(f - s - t))) / max(star_light, float(np.mean(np.abs(t))), 1e-9)

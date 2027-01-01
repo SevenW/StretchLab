@@ -10,11 +10,12 @@ import threading
 
 from PySide6.QtCore import QEvent, QObject, QSettings, Qt
 from PySide6.QtGui import QAction, QColor, QKeySequence, QPalette
-from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QComboBox, QDockWidget,
-                               QFileDialog, QLabel, QLineEdit, QMainWindow, QMenu,
-                               QMessageBox, QToolButton)
+from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QComboBox, QDialog,
+                               QDialogButtonBox, QDockWidget, QFileDialog, QGridLayout, QLabel,
+                               QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton,
+                               QToolButton, QVBoxLayout)
 
-from .. import __version__, engine, fileio, siril_bridge
+from .. import __version__, engine, fileio, siril_bridge, starsep
 from ..stretches import REGISTRY
 from .panels import ParamsPanel
 from .session import Session
@@ -35,6 +36,7 @@ SHORTCUTS = """
 <tr><td><b>L</b></td><td>toggle synchronized zoom</td></tr>
 <tr><td><b>A</b></td><td>accurate ↔ fast preview (zoomed out: stretch, then average down)</td></tr>
 <tr><td><b>Ctrl+E</b></td><td>export selected at full resolution</td></tr>
+<tr><td><b>Ctrl+Shift+I</b></td><td>open inputs: linear · starless · stars (any combination but stars alone)</td></tr>
 <tr><td colspan=2><br><i>with a starless layer (Stars menu)</i></td></tr>
 <tr><td><b>Ctrl+Shift+O</b></td><td>load the starless layer of the open image</td></tr>
 <tr><td><b>X</b></td><td>all tiles: full-image stretch ↔ star-separated</td></tr>
@@ -88,6 +90,72 @@ class SpaceFilter(QObject):
                 self.keys[ev.key()](t == QEvent.Type.KeyPress)
             return True
         return False
+
+
+class InputsDialog(QDialog):
+    """Pick any combination of the three inputs: linear image, starless image, stars layer."""
+    ROWS = (("linear", "Linear image", "the stacked, unstretched image (before star removal)"),
+            ("starless", "Starless image", "linear image with the stars removed"),
+            ("stars", "Stars layer", "linear stars only (light adds up: linear = starless + stars)"))
+
+    def __init__(self, parent, start_dir: str, current: dict):
+        super().__init__(parent)
+        self.setWindowTitle("Open inputs")
+        self.setMinimumWidth(640)
+        self.start_dir = start_dir
+        lay = QVBoxLayout(self)
+        intro = QLabel("Every input is optional. Stars alone are not enough.<br>"
+                       "<small>linear: classic stretch · starless: stretch the starless image · "
+                       "linear + starless: star-separated · with stars: the missing one of "
+                       "linear / starless is derived</small>")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        grid = QGridLayout()
+        lay.addLayout(grid)
+        self.edits: dict[str, QLineEdit] = {}
+        for i, (role, label, tip) in enumerate(self.ROWS):
+            ed = QLineEdit(current.get(role) or "")
+            ed.setPlaceholderText(f"(none) - {tip}")
+            ed.setClearButtonEnabled(True)
+            btn = QPushButton("Browse…")
+            btn.clicked.connect(lambda _=False, r=role: self._browse(r))
+            grid.addWidget(QLabel(label), i, 0)
+            grid.addWidget(ed, i, 1)
+            grid.addWidget(btn, i, 2)
+            self.edits[role] = ed
+        self.err = QLabel()
+        self.err.setStyleSheet("color: #e08080;")
+        lay.addWidget(self.err)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                              QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self._ok)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def _browse(self, role):
+        cur = self.edits[role].text().strip()
+        d = os.path.dirname(cur) if cur else self.start_dir
+        path, _ = QFileDialog.getOpenFileName(self, dict((r, l) for r, l, _ in self.ROWS)[role],
+                                              d, fileio.OPEN_FILTER)
+        if path:
+            self.edits[role].setText(path)
+            self.start_dir = os.path.dirname(path)
+
+    def paths(self) -> dict:
+        return {r: (e.text().strip() or None) for r, e in self.edits.items()}
+
+    def _ok(self):
+        p = self.paths()
+        try:
+            starsep.input_kind({r for r, v in p.items() if v})
+        except ValueError as e:
+            self.err.setText(str(e))
+            return
+        missing = [v for v in p.values() if v and not os.path.isfile(v)]
+        if missing:
+            self.err.setText(f"not found: {missing[0]}")
+            return
+        self.accept()
 
 
 class MainWindow(QMainWindow):
@@ -156,6 +224,8 @@ class MainWindow(QMainWindow):
         mh = mb.addMenu("&Help")
 
         a_open = self._act("Open…", self.open_dialog, "Ctrl+O", mf)
+        self._act("Open inputs…", self.inputs_dialog, "Ctrl+Shift+I", mf,
+                  "Open any combination of linear image, starless image and stars layer")
         a_demo = self._act("Demo image", s.load_demo, "Ctrl+Shift+D", mf,
                            "Synthetic linear nebula/galaxy/star field")
         mf.addSeparator()
@@ -209,6 +279,9 @@ class MainWindow(QMainWindow):
 
         self._act("Load starless layer…", self.starless_dialog, "Ctrl+Shift+O", ms,
                   "Linear starless version of the open image (StarNet++, StarXTerminator, …)")
+        self._act("Load stars layer…", self.stars_dialog, None, ms,
+                  "Linear stars-only layer of the open image. Without a starless layer, the "
+                  "starless layer is derived as linear − stars")
         self.a_sl_siril = self._act("Starless from Siril", s.starless_from_siril, None, ms,
                                     "Use Siril's current image (e.g. after StarXTerminator) "
                                     "as the starless layer")
@@ -295,8 +368,8 @@ class MainWindow(QMainWindow):
     def _title(self):
         img = self.session.image
         if img:
-            sl = self.session.starless
-            extra = f" + starless {sl.name}" if sl is not None else ""
+            note = self.session.input_note()
+            extra = f" - {note}" if note else ""
             self.setWindowTitle(f"StretchLab {__version__} - {img.name} "
                                 f"({img.width}×{img.height}, {img.nch} ch){extra}")
 
@@ -322,17 +395,39 @@ class MainWindow(QMainWindow):
             self.settings.setValue("lastdir", os.path.dirname(path))
             self.session.open_file(path)
 
+    def _layer_dir(self):
+        img = self.session.image
+        path = img.meta.get("path") if img is not None else None
+        return os.path.dirname(path) if path else self.settings.value("lastdir", "")
+
     def starless_dialog(self):
         img = self.session.image
         if img is None:
             self.session.message.emit("Open the original (linear) image first")
             return
-        path = img.meta.get("path")
-        d = os.path.dirname(path) if path else self.settings.value("lastdir", "")
-        path, _ = QFileDialog.getOpenFileName(self, f"Starless layer of {img.name}", d,
-                                              fileio.OPEN_FILTER)
+        path, _ = QFileDialog.getOpenFileName(self, f"Starless layer of {img.name}",
+                                              self._layer_dir(), fileio.OPEN_FILTER)
         if path:
             self.session.open_starless(path)
+
+    def stars_dialog(self):
+        img = self.session.image
+        if img is None:
+            self.session.message.emit("Open the linear image first (or File → Open inputs…)")
+            return
+        path, _ = QFileDialog.getOpenFileName(self, f"Stars layer of {img.name}",
+                                              self._layer_dir(), fileio.OPEN_FILTER)
+        if path:
+            self.session.open_stars(path)
+
+    def inputs_dialog(self):
+        cur = {r: i["path"] for r, i in self.session.inputs.items() if not i["derived"]}
+        dlg = InputsDialog(self, self.settings.value("lastdir", ""), cur)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            p = dlg.paths()
+            first = next(v for v in p.values() if v)
+            self.settings.setValue("lastdir", os.path.dirname(first))
+            self.session.open_inputs(p["linear"], p["starless"], p["stars"])
 
     def export_dialog(self):
         v = self.session.selected
@@ -376,9 +471,31 @@ class MainWindow(QMainWindow):
             e.acceptProposedAction()
 
     def dropEvent(self, e):
-        urls = e.mimeData().urls()
-        if urls:
-            self.session.open_file(urls[0].toLocalFile())
+        """One file: a linear image, or - onto an open image - its starless / stars layer.
+        Several files: assigned to linear / starless / stars by their names."""
+        paths = [u.toLocalFile() for u in e.mimeData().urls() if u.toLocalFile()]
+        s = self.session
+        if len(paths) == 1:
+            role = starsep.guess_role(paths[0])
+            if s.image is not None and not s.image_is_starless and role == "starless":
+                s.open_starless(paths[0])
+            elif s.image is not None and not s.image_is_starless and role == "stars":
+                s.open_stars(paths[0])
+            elif role == "starless":
+                s.open_inputs(starless=paths[0])
+            else:                                  # stars alone would be refused: treat as linear
+                s.open_file(paths[0])
+        elif paths:
+            roles: dict = {}
+            for p in paths:
+                r = starsep.guess_role(p)
+                if r in roles:
+                    s.message.emit(f"Error: two {r} files dropped - name the starless image "
+                                   f"'…starless…' and the stars layer '…stars…', or use "
+                                   f"File → Open inputs…")
+                    return
+                roles[r] = p
+            s.open_inputs(roles.get("linear"), roles.get("starless"), roles.get("stars"))
 
     def closeEvent(self, e):
         self.settings.setValue("geometry", self.saveGeometry())
@@ -387,12 +504,20 @@ class MainWindow(QMainWindow):
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="stretchlab")
-    ap.add_argument("image", nargs="?", help="linear image to open")
+    ap.add_argument("image", nargs="?", help="linear image to open (optional: a starless "
+                                             "image and/or a stars layer can be given instead)")
     ap.add_argument("--demo", action="store_true", help="open the synthetic demo image")
     ap.add_argument("--siril", action="store_true", help="connect to running Siril (sirilpy)")
     ap.add_argument("--starless", help="linear starless layer of the image "
-                                       "(default: a starless_* file found next to the image)")
+                                       "(default: a starless_* file found next to the image). "
+                                       "Without an image: stretch the starless image alone")
+    ap.add_argument("--stars", help="linear stars-only layer of the image (default: a stars_* "
+                                    "file found next to the image). With --starless and no "
+                                    "image, the linear image is derived as starless + stars; "
+                                    "with an image and no starless layer, starless = image − stars")
     args = ap.parse_args(argv)
+    if args.stars and not (args.image or args.starless):
+        ap.error("--stars alone is not enough: give the linear image or --starless as well")
 
     threading.Thread(target=engine.warmup, daemon=True).start()   # compile kernels early
     app = QApplication.instance() or QApplication(sys.argv[:1])
@@ -414,8 +539,8 @@ def main(argv=None) -> int:
     win.show()
     if session.siril is not None:
         session.load_from_siril()
-    elif args.image:
-        session.open_file(args.image, starless=args.starless)
+    elif args.image or args.starless or args.stars:
+        session.open_inputs(args.image, args.starless, args.stars)
     elif args.demo:
         session.load_demo()
     return app.exec()

@@ -2,6 +2,8 @@
 
 StretchLab can stretch a **starless** version of the image on its own, then put the stars back. This page explains why that helps, how the recombination works, how to make a starless layer with Siril, and how to compare the two approaches A/B in the GUI or with the `compare` tool.
 
+StretchLab accepts the linear image, the starless image and the stars layer in any combination except stars alone: the missing layer is derived (`starless = linear − stars`, `linear = starless + stars`), and a starless image alone is simply stretched. See *Inputs* in the [README](../README.md).
+
 The classic single-image workflow is unchanged. Without a starless layer, nothing is different, and even with one loaded every tile stays a classic full-image stretch until you switch it.
 
 ## Why a starless layer helps
