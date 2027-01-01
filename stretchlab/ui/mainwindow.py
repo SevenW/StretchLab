@@ -440,8 +440,8 @@ class MainWindow(QMainWindow):
             name += "_" + v.layer
         safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in name)
         path, _ = QFileDialog.getSaveFileName(
-            self, "Export stretched image", os.path.join(d, f"{base}_{safe}.tif"),
-            "TIFF 16-bit (*.tif);;FITS 32-bit float (*.fits);;PNG 8-bit (*.png);;JPEG (*.jpg)")
+            self, "Export stretched image", os.path.join(d, f"{base}_{safe}.fits"),
+            "FITS 32-bit float (*.fits);;TIFF 16-bit (*.tif);;PNG 8-bit (*.png);;JPEG (*.jpg)")
         if path:
             self.settings.setValue("exportdir", os.path.dirname(path))
             self.session.export(v.uid, path)

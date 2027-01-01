@@ -62,6 +62,18 @@ class InputLogic(unittest.TestCase):
             self.assertEqual(starsep.find_stars(os.path.join(d, "stars_M45.fit")), [])
 
 
+class FitsExport(unittest.TestCase):
+    def test_non_ascii_history_does_not_leave_empty_file(self):
+        """A non-ASCII history line (the inputs note has '·' and '−') used to raise
+        after the file was opened, leaving a zero-byte FITS."""
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "out.fits")
+            data = np.random.default_rng(0).random((12, 20, 3), dtype=np.float32)
+            fileio.write_fits(p, data, ["inputs: starless a.fit · stars b.fit (derived) − x"])
+            self.assertGreater(os.path.getsize(p), 0)
+            np.testing.assert_allclose(fileio.load(p).data, np.moveaxis(data, -1, 0), atol=1e-6)
+
+
 class SessionInputs(unittest.TestCase):
     """Load every input combination through Session and check what it builds."""
 

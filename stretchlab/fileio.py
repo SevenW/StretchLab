@@ -228,6 +228,7 @@ def write_fits(path: str, data_hwc: np.ndarray, history: list[str] | None = None
 
     lines = [card(k, v) for k, v in cards]
     for h in history or []:
+        h = h.encode("ascii", "replace").decode("ascii").replace("?", "-") if not h.isascii() else h
         while h:
             lines.append(("HISTORY " + h[:72]).ljust(80))
             h = h[72:]
@@ -235,8 +236,9 @@ def write_fits(path: str, data_hwc: np.ndarray, history: list[str] | None = None
     header = "".join(lines)
     header += " " * ((2880 - len(header) % 2880) % 2880)
     planes = np.ascontiguousarray(np.moveaxis(data_hwc, -1, 0)[:, ::-1, :], dtype=">f4")
+    raw = header.encode("ascii", "replace")          # before open(): never leave an empty file
     with open(path, "wb") as f:
-        f.write(header.encode("ascii"))
+        f.write(raw)
         planes.tofile(f)
         pad = (2880 - planes.nbytes % 2880) % 2880
         f.write(b"\0" * pad)
