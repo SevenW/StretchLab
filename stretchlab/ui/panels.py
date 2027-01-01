@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGr
                                QGroupBox, QHBoxLayout, QLabel, QPushButton, QScrollArea,
                                QSizePolicy, QSlider, QSpinBox, QVBoxLayout, QWidget)
 
-from .. import engine, starsep
+from .. import engine, metrics, starsep
 from ..stretches import COMMON_PARAMS, REGISTRY, Param
 
 STEPS = 1000
@@ -311,6 +311,7 @@ class ParamsPanel(QWidget):
         session.metricsUpdated.connect(self._updated)
         session.imageChanged.connect(lambda: self.show_variant(self.uid))
         session.layersChanged.connect(self._layers_changed)
+        session.qualityChanged.connect(lambda: self._info(self.session.variant(self.uid)))
 
     # -------------------------------------------------------------------
     def _algo_changed(self, _):
@@ -397,7 +398,7 @@ class ParamsPanel(QWidget):
         self._info(v)
 
     def _info(self, v):
-        m, prep = v.metrics, v.prepared
+        m, prep = (v.metrics, v.prepared) if v is not None else (None, None)
         if not m or not prep:
             self.info.setText("")
             return
@@ -408,10 +409,25 @@ class ParamsPanel(QWidget):
                                                   for k, val in plan.g.resolved.items())
         stars = f" · star area {100 * m['star_area']:.2f}%" if "star_area" in m else ""
         ms = plan.prep_ms if plan is not None else prep.prep_ms
+        prof = metrics.PROFILES[m.get("profile", "image")]
+        if prof.name == "stars":
+            body = (f"floor {m['floor']:.3f} · noise {m['floor_noise']:.4f} · "
+                    f"peak {m['star_peak']:.2f} · cores blown {100 * m['core_clip']:.1f}% · "
+                    f"colour {m['star_colour']:.2f}"
+                    + (f" · speckle {100 * m['speckle']:.2f}%" if "speckle" in m else ""))
+        else:
+            hi = (f"core {m['core']:.2f} (p{prof.core_pct:g}, aim "
+                  f"{prof.core_min:g}–{prof.core_max:g})" if prof.name == "starless"
+                  else f"highlights {m['highlights']:.2f}")
+            body = (f"sky {m['bg']:.3f} · lift {m['lift']:.3f} · {hi} · noise {m['noise']:.4f} · "
+                    f"crushed {100 * m['crushed']:.2f}% · blown {100 * m['blown']:.2f}% · "
+                    f"clipped {100 * m['clipped']:.1f}% · entropy {m['entropy']:.2f} · "
+                    f"colour {m['colour']:.3f}")
+        why = metrics.penalty_text(m)
+        why = f"<br><span style='color:#d0a060'>{why}</span>" if why else ""
+        q = starsep.quality_text(self.session.quality) if self.session.quality else ""
+        q = f"<br><span style='color:#a0a0c0'>{q}</span>" if q else ""
         self.info.setText(
-            f"<b>score {m['score']:.0f}</b> · sky {m['bg']:.3f} · lift {m['lift']:.3f} · "
-            f"highlights {m['highlights']:.2f} · noise {m['noise']:.4f} · "
-            f"crushed {100 * m['crushed']:.2f}% · blown {100 * m['blown']:.2f}% · "
-            f"clipped {100 * m['clipped']:.1f}% · entropy {m['entropy']:.2f} · "
-            f"colour {m['colour']:.3f}{stars}<br><span style='color:#808080'>{res} · "
+            f"<b>score {m['score']:.0f}</b> <span style='color:#808080'>({prof.label})</span> · "
+            f"{body}{stars}{why}{q}<br><span style='color:#808080'>{res} · "
             f"prepare {ms:.1f} ms</span>")

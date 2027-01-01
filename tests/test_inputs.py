@@ -145,6 +145,25 @@ class SessionInputs(unittest.TestCase):
         self.assertIsNone(s.starless)
         self.assertIn("linear image is needed", s.messages[-1])
 
+    def test_profiles_and_quality(self):
+        """Starless-only tiles are scored as starless; the removal check runs once the
+        layer's pyramid is built (with the linear image: stars left, holes, added)."""
+        s = self.open(starless="starless_M45")
+        self.wait(s, lambda: s.quality is not None)
+        self.assertTrue(all(v.metrics["profile"] == "starless" for v in s.variants))
+        self.assertIn("peaks_per_mp", s.quality)
+        t = self.open(linear="M45", starless="starless_M45")
+        self.wait(t, lambda: t.quality is not None)
+        self.assertTrue({"stars", "left", "left_bright", "holes", "added"} <= set(t.quality))
+        self.assertTrue(all(v.metrics["profile"] == "image" for v in t.variants))
+        t.set_layer_all("starless")
+        self.wait(t, lambda: all(v.plan is not None and v.metrics["profile"] == "starless"
+                                 for v in t.variants))
+        t.set_layer_all("stars")
+        self.wait(t, lambda: all(v.metrics["profile"] == "stars" for v in t.variants))
+        t.clear_starless()
+        self.assertIsNone(t.quality)
+
     def test_linear_starless(self):
         s = self.open(linear="M45", starless="starless_M45")
         self.assertEqual(s.input_kind, "linear+starless")

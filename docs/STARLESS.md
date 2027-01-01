@@ -115,6 +115,35 @@ The tile label shows the layer, for example *GHS · star-separated*, and the met
 
 Rendering a star-separated frame takes three table passes plus one compose kernel. For a 3.8 MP 1:1 view that is 16–26 ms on the M1 Pro and 120–160 ms on the 4-core Intel laptop, against 2–8 ms and 10–47 ms for a classic stretch. Gallery tiles are much smaller, so this only shows in a large focus view, and the previous frame stays on screen while a new one computes.
 
+## Scores and checks per layer
+
+The score flags common stretch failures, but what counts as a failure depends on what the frame shows. StretchLab therefore scores every tile with the profile of its layer. The panel names the profile next to the score and lists the largest point losses, for example *−5 core too dim · −3 colour cast*.
+
+| Profile | Used for | What differs |
+|---|---|---|
+| image with stars | classic stretch, star-separated composite, a derived linear image | Nothing: the original scoring. Highlights (99.9th percentile) should reach 0.85, and star cores may clip a little (0.2 % white, 1 % one channel). |
+| starless layer | *Show = starless*, or a starless image opened on its own | The brightest pixels are nebula, not stars, so **"reach white" is replaced by a core window**. The 99.5th percentile should lie between 0.55 (uses the tonal range) and 0.92 (headroom for the stars screened on top later). **Clipping is judged 4× stricter**, because no star cores excuse it. Sky and faint-signal masks come from the starless linear data. |
+| stars layer | *Show = stars* | **A black background is correct**, so sky level, crushed shadows and lift are not scored. Scored instead: background and noise leaking into the layer, **noise speckle** (visible light where `linear − starless` shows no star), blown star cores that were not already saturated in the input, star colour, and whether the brightest stars reach 0.6. |
+
+Why this was needed: on the M45 crop the old scoring gave the starless layer 6–16 points less than the composite made from it (GHS 92 → 85, Masked 91 → 76). Almost all of that came from "highlights too dim", which is the right result for a starless layer, not a fault. The stars layer always scored 0, because a black background counted as crushed shadows and a too-dark sky.
+
+Pixels where the star curve already drives the starless layer to white are left out of the stars-layer score. Unscreen is undefined there, and the composite is white anyway.
+
+### Star-removal check
+
+When a starless layer is loaded (or derived), StretchLab checks the removal once, in the background, at a scale of at most 2 MP. The result appears in the status bar and the panel, and the `compare` tool logs it per starless layer.
+
+- **Stars left:** stars are detected in the linear image as compact peaks, 8 local noise sigmas above a 15×15 mean with most of the excess inside 5×5. A star counts as left if the starless layer still has more than 30 % of its peak there, and more than 5 noise sigmas. This is reported for all stars and for the brightest 10 % separately, because StarNet tends to leave the brightest stars.
+- **Holes:** the share of pixels that the removal dug more than 5 local sigmas below the local background, beyond what the linear image itself has. These are dark pits or rings where a star was over-subtracted.
+- **Added light:** the share of pixels that are more than 5 local sigmas brighter than in the original.
+- **Starless image only:** without the linear image, only compact peaks per megapixel are counted, as possible residual stars. On the synthetic demo a clean starless layer has 5 per MP and the full image 342.
+
+Noise is measured locally (mean |3×3 high-pass|, clipped), because shot noise grows with the signal. With one sky sigma, every noise peak in a bright galaxy would count as a star.
+
+On the synthetic demo, where the starless layer is exact: 0.4 % of stars left, no holes, no added light. Leaving the brightest 0.3 % of star pixels in gives 34 % left, 100 % of the brightest. 200 half-depth pits give 0.08 % holes, and 150 faint blobs give 0.23 % added light. A nebula knot or galaxy core compact enough to pass as a star, correctly kept, counts as left, so on very small images or compact galaxies the number reads high.
+
+The thresholds are in `metrics.PROFILES` and at the top of the star-removal section in `starsep.py`. They are calibrated on the synthetic demo and the M45 compare run, not on a large set of real images.
+
 ## Comparison tool
 
 ```
@@ -138,5 +167,5 @@ Star options: `--stars match|asinh|masked|mtf`, `--star-target`, `--strength`, `
 
 - **The result depends on the star removal.** Residual blobs, bright stars left behind, or nebula knots and small galaxies removed as "stars" all show up in the composite. Compare tools with `compare --starless … --starless …`.
 - **The stars-only view can look tinted.** With a luminance-mode star curve (`match` on GHS/HMS/asinh), the stars layer is what each star adds *relative to its background*. On a strongly coloured nebula that looks tinted on its own; the composite is right. The asinh/masked/mtf star curves give a natural-looking stars layer.
-- **The score is the same heuristic as for full-image stretches.** It does not reward small stars. Star area is reported next to it.
+- **The score is a heuristic per layer** (see *Scores and checks per layer*). The image profile does not reward small stars; star area is reported next to it.
 - The sirilpy bridge (*Starless from Siril*) has not been tested with a live Siril yet.

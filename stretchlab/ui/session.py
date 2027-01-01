@@ -79,6 +79,7 @@ class Session(QObject):
     selectionChanged = Signal(int)
     referenceChanged = Signal()
     layersChanged = Signal()          # starless layer loaded / removed / pyramid ready
+    qualityChanged = Signal()         # star-removal check of the starless layer done
     previewChanged = Signal()         # accurate <-> fast preview
     message = Signal(str)
     busy = Signal(bool)
@@ -101,6 +102,7 @@ class Session(QObject):
         # together with the stars layer; "stars" is never derived.
         self.inputs: dict[str, dict] = {}
         self.samples = None                         # aligned (full, starless) metric samples
+        self.quality: dict | None = None            # star-removal check (starsep.removal_quality)
         self.flip_active = False                    # hold B: full <-> star-separated
         self.flip: tuple | None = None              # (uid, prepared, plan, label)
         self._flip_seq = 0
@@ -292,6 +294,7 @@ class Session(QObject):
         self.image = img
         self.starless = self.samples = self.flip = None
         self.starless_path = None
+        self.quality = None
         self.inputs = {}
         if bundle is None:
             self._set_input("linear", img.name, img.meta.get("path"))
@@ -335,6 +338,8 @@ class Session(QObject):
     def _pyramid_done(self, res):
         img, dt = res
         if img is self.image:
+            if self.image_is_starless:                 # starless only: check it on its own
+                self._check_quality(None, img)
             self.imageChanged.emit()
             self.message.emit(f"{img.name}: {img.width}×{img.height}×{img.nch} · "
                               f"pyramid {len(img.levels)} levels in {dt:.2f} s · "
@@ -360,6 +365,7 @@ class Session(QObject):
             return
         v.busy = True
         img, sl, samples, key, params = self.image, self.starless, self.samples, v.key, dict(v.params)
+        profile = "starless" if self.image_is_starless else "image"
 
         def show(res, v=v):              # frame first, metrics follow
             im, sll, prep, plan = res
@@ -373,7 +379,7 @@ class Session(QObject):
             if samples is not None:
                 m = starsep.evaluate(samples, prep, plan)
             else:
-                m = metrics.compute(img.stats, prep)
+                m = metrics.compute(img.stats, prep, profile)
             return img, sl, prep, m
 
         def done(res, v=v):
@@ -599,12 +605,36 @@ class Session(QObject):
         self._starless_pyramid(sl)
 
     def _starless_pyramid(self, sl: AstroImage):
+        img = self.image
+
         def pyr(s=sl):
             s.build_pyramid()
             starsep.warmup()
             return s
-        self.submit(pyr, on_done=lambda s: s is self.starless and self.layersChanged.emit(),
-                    track=True)
+
+        def done(s):
+            if s is self.starless:
+                self.layersChanged.emit()
+                self._check_quality(img, s)
+        self.submit(pyr, on_done=done, track=True)
+
+    def _check_quality(self, full: AstroImage | None, sl: AstroImage):
+        """Star-removal check of the starless layer, in the background (~0.1-1 s)."""
+        self.quality = None
+        self.qualityChanged.emit()
+
+        def work():
+            fl = None if full is None else full.levels
+            return full, sl, starsep.removal_quality(fl, sl.levels)
+
+        def done(res):
+            f, s, q = res
+            current = self.starless if f is not None else self.image
+            if s is current and (f is None or f is self.image):
+                self.quality = q
+                self.qualityChanged.emit()
+                self.message.emit(starsep.quality_text(q))
+        self.submit(work, on_done=done, on_error=lambda e: None)
 
     def open_stars(self, path: str, auto: bool = False):
         """Add the stars-only layer of the open image.  Without a starless layer the
@@ -660,6 +690,8 @@ class Session(QObject):
             return
         self.starless = self.samples = self.flip = None
         self.starless_path = None
+        self.quality = None
+        self.qualityChanged.emit()
         self._set_input("starless", None)
         for v in self.variants:
             v.plan = None

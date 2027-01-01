@@ -114,7 +114,8 @@ class StarSeparated(unittest.TestCase):
         m_full = starsep.evaluate(self.samples, prep, None)
         m_sl = starsep.evaluate(self.samples, *(lambda p: (p.main, p))(self.plan(sx_mode="starless")))
         self.assertGreater(m_full["star_area"], 0.0)
-        self.assertEqual(m_sl["star_area"], 0.0)
+        self.assertNotIn("star_area", m_sl)              # a starless frame has no stars
+        self.assertEqual((m_full["profile"], m_sl["profile"]), ("image", "starless"))
         for m in (m_full, m_sl):
             self.assertTrue(0 <= m["score"] <= 100)
 
@@ -185,8 +186,14 @@ class StarSeparated(unittest.TestCase):
             for f in ("index.html", "overview.jpg", "crops_1.jpg", "metrics.csv",
                       "00_stf_full.jpg", "01_hms_sep0.jpg", "01_hms_stars_crop1.jpg"):
                 self.assertIn(f, files)
+            import csv
             with open(os.path.join(out, "metrics.csv"), encoding="utf-8") as f:
-                self.assertEqual(len(f.read().strip().splitlines()), 1 + 2 * 4)
+                rows = list(csv.DictReader(f))
+            self.assertEqual(len(rows), 2 * 4)
+            self.assertEqual([r["profile"] for r in rows[:4]],
+                             ["image", "image", "starless", "stars"])
+            self.assertTrue(rows[2]["core"] and not rows[2]["star_area"])
+            self.assertTrue(rows[3]["floor"] and "penalties" in rows[0])
 
     def test_settings_defaults(self):
         sp = starsep.settings({"sx_mode": "stars"})

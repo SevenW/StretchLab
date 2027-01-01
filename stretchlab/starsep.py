@@ -41,7 +41,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from . import engine
-from .stats import ImageStats
+from .stats import MADN, ImageStats
 from .stretches import Param
 
 LAYERS = ("full", "composite", "starless", "stars")
@@ -318,22 +318,196 @@ def _sample_out(fs, ss, plan: Plan | None, prep: engine.Prepared | None) -> np.n
     return np.ascontiguousarray(out[0].T)
 
 
-def evaluate(samples, prep: engine.Prepared | None, plan: Plan | None) -> dict:
-    """Metrics of a variant on aligned samples, plus the visible star area.
+def profile_of(plan: Plan | None) -> str:
+    """Scoring profile of a frame (see :mod:`stretchlab.metrics`)."""
+    if plan is None or plan.mode == "composite":
+        return "image"
+    return plan.mode                    # starless | stars
 
-    The star area is measured the same way for every mode: final output minus
-    what the same pipeline gives when the full layer is replaced by the
-    starless one.  So a classic stretch and its star-separated version get
-    directly comparable numbers."""
+
+def _real_stars(fs: np.ndarray, ss: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    """(n,) bool: sample pixels with real star light: linear full − starless more
+    than 3 sigmas of its own noise above zero (robust: stars cover few pixels) and
+    above the sky noise of the image (so an exact, noise-free difference does not
+    turn every faint wing into a "star")."""
+    C = fs.shape[0]
+    w = weights[:C] / weights[:C].sum()
+    d = np.tensordot(w, fs - ss, axes=1)
+    med = float(np.median(d))
+    sig = float(MADN * np.median(np.abs(d - med)))
+    lf = np.tensordot(w, fs, axes=1)
+    mf = float(np.median(lf))
+    sky = float(MADN * np.median(mf - lf[lf <= mf]))
+    return d > med + max(3 * sig, sky, 1e-7)
+
+
+def evaluate(samples, prep: engine.Prepared | None, plan: Plan | None) -> dict:
+    """Metrics of a variant on aligned samples, scored with the profile of the
+    layer it shows, plus the visible star area.
+
+    The star area is measured the same way for every mode that has stars:
+    final output minus what the same pipeline gives when the full layer is
+    replaced by the starless one.  So a classic stretch and its star-separated
+    version get directly comparable numbers.  A starless frame has no star
+    area; its sky and faint-signal masks come from the starless data."""
     from . import metrics
     fs, ss = samples
+    profile = profile_of(plan)
     out = _sample_out(fs, ss, plan, prep)
-    base = _sample_out(ss, ss, plan, prep) if (plan is None or plan.mode != "stars") \
-        else np.zeros_like(out)
     weights = (plan.weights if plan is not None else prep.weights)
-    m = metrics.from_output(fs, out, weights)
-    m["star_area"] = float(np.mean((out - base).max(axis=0) > STAR_THRESHOLD))
+    if profile == "stars":
+        # where the star curve already saturates the starless layer, unscreen is
+        # undefined and the composite is white either way: not the star layer's fault
+        b = engine.apply_sample(ss, plan.g)
+        C = b.shape[0]
+        ok = np.tensordot(weights[:C] / weights[:C].sum(), b, axes=1) < 0.98
+        real = _real_stars(fs, ss, weights)[ok]
+        m = metrics.from_output(fs[:, ok], out[:, ok], weights, profile, real)
+    else:
+        m = metrics.from_output(ss if profile == "starless" else fs, out, weights, profile)
+    if profile != "starless":
+        base = _sample_out(ss, ss, plan, prep) if profile == "image" else np.zeros_like(out)
+        m["star_area"] = float(np.mean((out - base).max(axis=0) > STAR_THRESHOLD))
     return m
+
+
+# --------------------------------------------------------------------------
+# quality of the star removal (once per starless layer)
+# --------------------------------------------------------------------------
+
+QUALITY_PIXELS = 2_000_000      # analysis scale: finest pyramid level at most this large
+STAR_SIGMA = 8.0                # a detected star peaks this many local noise sigmas above its surroundings
+RESIDUAL_VISIBLE = 0.3          # a star counts as left behind above this share of its peak
+RESIDUAL_SIGMA = 5.0            # ... and this many local noise sigmas
+
+
+def _lum(data: np.ndarray) -> np.ndarray:
+    return data.mean(axis=0) if data.shape[0] > 1 else data[0]
+
+
+def _analysis_level(levels: list[np.ndarray]) -> tuple[np.ndarray, int]:
+    """(C, h, w) level of at most QUALITY_PIXELS pixels and its binning factor."""
+    from .image import bin2
+    lv, f = levels[0], 1
+    for i, a in enumerate(levels):
+        lv, f = a, 2 ** i
+        if a.shape[1] * a.shape[2] <= QUALITY_PIXELS:
+            return lv, f
+    while lv.shape[1] * lv.shape[2] > QUALITY_PIXELS and min(lv.shape[1:]) >= 64:
+        lv, f = bin2(lv), f * 2
+    return lv, f
+
+
+def _box(a: np.ndarray, r: int) -> np.ndarray:
+    """Mean over a (2r+1)² box (edge padded), via an integral image."""
+    k = 2 * r + 1
+    p = np.pad(a.astype(np.float64), r + 1, mode="edge")
+    ii = p.cumsum(0).cumsum(1)
+    s = ii[k:, k:] - ii[:-k, k:] - ii[k:, :-k] + ii[:-k, :-k]
+    return (s[:a.shape[0], :a.shape[1]] / (k * k)).astype(np.float32)
+
+
+COMPACT = 0.35                  # share of a peak's 15×15 excess that must sit inside 5×5
+
+
+def noise_map(L: np.ndarray) -> np.ndarray:
+    """Local pixel-noise sigma: mean |3×3 high-pass| over 25×25, clipped so stars
+    and edges do not count, scaled to a Gaussian sigma.  Shot noise grows with the
+    signal, so one sky sigma would turn every bright nebula into "detections"."""
+    d = np.abs(L - _box(L, 1))
+    d = np.minimum(d, 3 * _box(d, 12))
+    return np.maximum(1.33 * _box(d, 12), 1e-7)
+
+
+def _peaks(L: np.ndarray, sigma_k: float = STAR_SIGMA, limit: int = 4000, nm=None):
+    """Compact bright peaks (stars): local 3×3 maxima that stand ``sigma_k`` local
+    noise sigmas above a 15×15 box mean, with at least ``COMPACT`` of that excess
+    inside 5×5 (extended nebula structure fails this).
+    Returns (rows, cols, excess, noise map, excess map)."""
+    ex = L - _box(L, 7)
+    nm = noise_map(L) if nm is None else nm
+    c = ex[1:-1, 1:-1]
+    mx = np.maximum.reduce([ex[1 + dy:ex.shape[0] - 1 + dy, 1 + dx:ex.shape[1] - 1 + dx]
+                            for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx])
+    ys, xs = np.nonzero((c > sigma_k * nm[1:-1, 1:-1]) & (c >= mx))
+    ys, xs = ys + 1, xs + 1
+    e = ex[ys, xs]
+    small = (L - _box(L, 2))[ys, xs]
+    keep = small >= COMPACT * e
+    ys, xs, e = ys[keep], xs[keep], e[keep]
+    if e.size > limit:
+        keep = np.argsort(e)[-limit:]
+        ys, xs, e = ys[keep], xs[keep], e[keep]
+    return ys, xs, e, nm, ex
+
+
+def removal_quality(full_levels: list[np.ndarray] | None, sl_levels: list[np.ndarray]) -> dict:
+    """How well the stars were removed, measured once per starless layer.
+
+    With the linear image: stars are detected in the full image (compact peaks
+    above ``STAR_SIGMA``) and looked up in the starless layer at the same place.
+    ``left`` is the share of stars still visible there (above ``RESIDUAL_VISIBLE``
+    of their peak and ``RESIDUAL_SIGMA`` local noise sigmas), ``left_bright`` the same for the brightest 10 % (StarNet, for
+    example, tends to leave the brightest stars), ``residual`` the median share of
+    star peak left.  ``holes`` is the share of pixels the removal dug below the
+    local background (5 local noise sigmas below a 25×25 box mean of the layer
+    clipped at +3σ, beyond what the full image has) and ``added`` the share it
+    made brighter than the original by 5 local sigmas.  All at the analysis scale
+    (at most ``QUALITY_PIXELS``).  A nebula knot that is bright and
+    compact enough to be detected as a star, and correctly kept, counts as left.
+
+    Without the linear image only ``peaks_per_mp`` is known: compact bright peaks
+    per megapixel of the original resolution (possible residual stars)."""
+    sl, f = _analysis_level(sl_levels)
+    Ls = _lum(sl)
+    mp = Ls.size * f * f / 1e6
+    q: dict = {"scale": f}
+    if full_levels is None:
+        ys, xs, e, _, _ = _peaks(Ls)
+        q["peaks_per_mp"] = float(len(e) / max(mp, 1e-9))
+        return q
+    full, ff = _analysis_level(full_levels)
+    if full.shape != sl.shape:                    # pyramids at different stages: bin again
+        from .image import bin2
+        while full.shape[1] > sl.shape[1]:
+            full = bin2(full)
+        while sl.shape[1] > full.shape[1]:
+            sl = bin2(sl)
+        Ls = _lum(sl)
+    Lf = _lum(full)
+    nm = noise_map(Lf)
+    ys, xs, e, _, _ = _peaks(Lf, nm=nm)
+    exs = Ls - _box(Ls, 7)
+    res = exs[ys, xs]
+    r = np.clip(res / np.maximum(e, 1e-9), -1.0, 2.0) if e.size else np.zeros(0)
+    # left behind: a visible share of the peak *and* clearly above the noise (the
+    # starless layer usually keeps the noise of the original, so a faint star's
+    # own noise peak would otherwise look like a residual)
+    left = (r > RESIDUAL_VISIBLE) & (res > RESIDUAL_SIGMA * nm[ys, xs])
+    q.update(stars=int(e.size), residual=float(np.median(r)) if r.size else 0.0,
+             left=float(np.mean(left)) if r.size else 0.0)
+    if r.size >= 10:
+        top = e >= np.percentile(e, 90)
+        q["left_bright"] = float(np.mean(left[top]))
+    else:
+        q["left_bright"] = q["left"]
+    # holes / added light against the local background, in local noise sigmas
+    def below(L):                       # clipped box mean: stars/filaments do not raise it
+        bg = _box(np.minimum(L, _box(L, 12) + 3 * nm), 12)
+        return float(np.mean(L < bg - 5 * nm))
+    q["holes"] = max(0.0, below(Ls) - below(Lf))
+    q["added"] = float(np.mean(Ls > Lf + 5 * nm))
+    return q
+
+
+def quality_text(q: dict | None) -> str:
+    if not q:
+        return ""
+    if "stars" not in q:
+        return f"starless check: {q['peaks_per_mp']:.0f} compact peaks/MP (possible residual stars)"
+    return (f"star removal: {100 * q['left']:.1f}% of {q['stars']} stars left "
+            f"(brightest {100 * q['left_bright']:.0f}%) · holes {100 * q['holes']:.2f}% · "
+            f"added light {100 * q['added']:.2f}%")
 
 
 # --------------------------------------------------------------------------

@@ -29,7 +29,7 @@ import time
 
 import numpy as np
 
-from . import engine, fileio, starsep
+from . import engine, fileio, metrics, starsep
 from .image import AstroImage
 from .stretches import DEFAULT_GALLERY, REGISTRY
 
@@ -162,11 +162,7 @@ def auto_crops(full: AstroImage, sl: AstroImage | None, size: int) -> list[tuple
 # --------------------------------------------------------------------------
 
 def _caption(m: dict) -> str:
-    s = (f"score {m['score']:.0f}  sky {m['bg']:.2f}  lift {m['lift']:.2f}  "
-         f"noise {m['noise']:.3f}  blown {100 * m['blown']:.2f}%")
-    if "star_area" in m:
-        s += f"  stars {100 * m['star_area']:.1f}%"
-    return s
+    return f"score {m['score']:.0f}  " + metrics.tile_line(m)
 
 
 def _level_for(img: AstroImage, width: int) -> int:
@@ -209,6 +205,7 @@ def run(args, log=print) -> str:
         sl.build_pyramid()
         layers.append((sl, starsep.aligned_samples(full.data, sl.data)))
         log(f"starless layer: {p}")
+        log("  " + starsep.quality_text(starsep.removal_quality(full.levels, sl.levels)))
     starsep.warmup()
     base = os.path.splitext(os.path.basename(args.image))[0]
     out = args.out or os.path.join(os.path.dirname(os.path.abspath(args.image)), f"{base}_starsep")
@@ -264,16 +261,19 @@ def run(args, log=print) -> str:
                 crow[k].append((ci, _caption(m)))
                 cfiles.append(cfn)
             frames.append(dict(col=ctitle, file=fn, crops=cfiles, caption=_caption(m)))
-            rec = {"stretch": label, "key": key, "column": ctitle}
-            rec.update({k: round(float(v), 5) for k, v in m.items() if k != "out_hist"})
+            rec = {"stretch": label, "key": key, "column": ctitle, "profile": m["profile"]}
+            rec.update({k: round(float(v), 5) for k, v in m.items()
+                        if k not in ("out_hist", "penalties", "profile")})
+            rec["penalties"] = metrics.penalty_text(m, n=5)
             records.append(rec)
         overview_rows.append(row)
         for k in range(len(crops)):
             crop_rows[k].append(crow[k])
         page.append(dict(label=label, key=key, frames=frames))
-        log(f"  {label:28s} " + " | ".join(f"{c[1]}: {r['score']:.0f} / stars "
-                                            f"{100 * r['star_area']:.1f}%"
-                                            for c, r in zip(cols, records[-len(cols):])))
+        log(f"  {label:28s} " + " | ".join(
+            f"{c[1]}: {r['score']:.0f}" + (f" / stars {100 * r['star_area']:.1f}%"
+                                           if "star_area" in r else "")
+            for c, r in zip(cols, records[-len(cols):])))
 
     titles = [c[1] for c in cols]
     labels = [lbl for _, _, lbl in items]
@@ -285,8 +285,9 @@ def run(args, log=print) -> str:
                os.path.join(out, f"crops_{k + 1}.jpg"),
                f"{full.name}: 100 % crop '{name}' at x={rect[0]} y={rect[1]} ({rect[2]}×{rect[3]})")
     with open(os.path.join(out, "metrics.csv"), "w", newline="", encoding="utf-8") as f:
-        keys = list(records[0])
-        wr = csv.DictWriter(f, fieldnames=keys)
+        keys = list(dict.fromkeys(k for r in records for k in r))     # union, first-seen order
+        keys.append(keys.pop(keys.index("penalties")))
+        wr = csv.DictWriter(f, fieldnames=keys, restval="")
         wr.writeheader()
         wr.writerows(records)
     _html(os.path.join(out, "index.html"), full.name, [sl.name for sl, _ in layers], titles,

@@ -36,7 +36,7 @@ run_stretchlab.bat --demo                      # synthetic linear test image
 ## Using it
 
 1. **Open** a linear (unstretched) image: FITS (8/16/32-bit int, 32/64-bit float, `.fz` via astropy), XISF, TIFF, PNG or JPG. You can also drag a file onto the window.
-2. The **gallery** shows 12 default stretches. Each tile shows a score (top right) and metrics (bottom): sky level, lift (how far faint signal clears the sky), sky noise, crushed shadows and blown highlights.
+2. The **gallery** shows 12 default stretches. Each tile shows a score (top right) and metrics (bottom): sky level, lift (how far faint signal clears the sky), sky noise, crushed shadows and blown highlights. A starless tile shows its core level instead of crushed shadows, and a stars-only tile shows background, noise, blown cores and speckle. The panel lists the largest point losses.
 3. **Zoom** with the mouse wheel and **pan** by dragging. All tiles follow, so you compare the same stars, the same faint dust and the same core. Press `1` for 100 %, `0` to fit.
 4. **Click** a tile to select it. The right panel shows its algorithm and parameters, its transfer curve on a log axis over the input histogram, and its output histogram.
 5. **Refine:**
@@ -161,7 +161,7 @@ tests/                python -m unittest discover -s tests -v
 
 ## Known limitations / next steps
 
-- The score is a transparent heuristic: sky level, noise budget, faint-signal lift, highlight use, crushed and blown pixels, colourfulness, colour cast, entropy. It is not an aesthetic judgment. The plan is to learn the user's preference from their picks.
+- The score is a transparent heuristic: sky level, noise budget, faint-signal lift, highlight use, crushed and blown pixels, colourfulness, colour cast, entropy. It is not an aesthetic judgment. Starless and stars-only frames are scored with their own profiles, and the panel lists where the points went (see [docs/STARLESS.md](docs/STARLESS.md#scores-and-checks-per-layer)). The plan is to learn the user's preference from their picks.
 - No local operations yet: no CLAHE with tiles, no masks. Star-separated stretching needs a starless layer made by an external tool (see [docs/STARLESS.md](docs/STARLESS.md)).
 - The Siril bridge is untested with a live Siril. The MPS path is tested on an M1 Pro and matches the CPU to 1e-4. CUDA is untested on real hardware, but the torch code path is unit-tested against the CPU result.
 - The demo image is synthetic and very Hα-dominant, so luminance-mode stretches look deep red on it.

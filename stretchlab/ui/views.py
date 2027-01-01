@@ -28,7 +28,7 @@ from PySide6.QtCore import QObject, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
-from .. import engine, starsep
+from .. import engine, metrics, starsep
 
 MARGIN = 0.12          # extra crop around the visible rect (fraction of span)
 MAX_SCALE = 32.0
@@ -266,10 +266,7 @@ class ImageView(QWidget):
             p.setPen(col)
             p.drawText(QPointF(self.width() - sw + pad, pad + fm.ascent()), sc)
             if self.width() > 260:
-                line = (f"bg {m['bg']:.2f}  lift {m['lift']:.2f}  noise {m['noise']:.3f}  "
-                        f"crush {100 * m['crushed']:.1f}%  blown {100 * m['blown']:.2f}%")
-                if "star_area" in m and self.width() > 340:
-                    line += f"  stars {100 * m['star_area']:.1f}%"
+                line = metrics.tile_line(m, wide=self.width() > 340)
                 lw = fm.horizontalAdvance(line) + 2 * pad
                 y = self.height() - fm.height() - 2 * pad
                 p.fillRect(QRectF(0, y, lw, fm.height() + 2 * pad), QColor(0, 0, 0, 130))
